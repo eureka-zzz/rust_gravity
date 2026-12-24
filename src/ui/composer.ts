@@ -30,6 +30,50 @@ const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
 };
 
+const FAMILY_EFFORT_SPECS: Array<{ match: RegExp; efforts: string[] }> = [
+  { match: /\bneon\b/i, efforts: ["low", "medium", "high", "xhigh"] },
+  { match: /\bcarbon\b/i, efforts: ["low", "medium", "high"] },
+  { match: /\bhelium\b/i, efforts: ["low", "medium", "high", "xhigh"] },
+  { match: /\bhydrogen\b/i, efforts: ["low", "medium", "high", "xhigh"] },
+  { match: /\bclaude\s+opus\s+5\.5\b/i, efforts: ["low", "medium", "high"] },
+  { match: /\bclaude\s+sonnet\s+5\.5\b/i, efforts: ["low", "medium", "high"] },
+];
+
+function stripEffortSuffix(modelId: string): string {
+  return modelId.replace(/-(?:low|medium|high|xhigh|extra[-_]?high|max)$/i, "");
+}
+
+function expandFamilyEfforts(
+  familyLabel: string,
+  entries: ModelEntry[],
+): ModelEntry[] {
+  if (/^Orchestrator\s*\([^)]+\)$/i.test(familyLabel) || entries.length === 0) {
+    return entries;
+  }
+  const spec = FAMILY_EFFORT_SPECS.find((s) => s.match.test(familyLabel));
+  if (!spec) {
+    return entries;
+  }
+  const existingEfforts = new Set(
+    entries
+      .map((e) => e.effort?.toLowerCase())
+      .filter((e): e is string => Boolean(e)),
+  );
+  const baseId = stripEffortSuffix(entries[0].id);
+  const merged = [...entries];
+  for (const eff of spec.efforts) {
+    if (!existingEfforts.has(eff)) {
+      merged.push({
+        id: `${baseId}-${eff}`,
+        display_name: `${familyLabel} (${formatEffortLabel(eff)})`,
+        family_label: familyLabel,
+        effort: eff,
+      });
+    }
+  }
+  return merged;
+}
+
 export const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: "/usage", desc: "Show server quota (%) and local token usage stats" },
   { cmd: "/compact", desc: "Summarize conversation context to save memory" },
@@ -117,7 +161,7 @@ export function groupModelsByFamily(
 
   return Array.from(grouped.entries()).map(([familyLabel, entries]) => ({
     familyLabel,
-    entries: [...entries].sort(
+    entries: expandFamilyEfforts(familyLabel, entries).sort(
       (a, b) => effortRank(a.effort) - effortRank(b.effort),
     ),
   }));

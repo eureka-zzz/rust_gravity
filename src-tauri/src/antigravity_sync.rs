@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 const TAIL_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_BRAIN_PREVIEW_BYTES: usize = 256 * 1024;
 const CUSTOMIZATIONS_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_TRANSCRIPT_CACHE_ENTRIES: usize = 64;
+const MAX_TOKEN_USAGE_CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone)]
 struct FileTokenRecord {
@@ -79,15 +81,6 @@ pub fn discover_gemini_dirs() -> Vec<PathBuf> {
         let primary = home.join(".gemini");
         if primary.is_dir() {
             dirs_out.push(primary);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(user_name) = home.file_name() {
-            for prefix in ["/mnt/arch/home", "/mnt/hdd/home"] {
-                let candidate = Path::new(prefix).join(user_name).join(".gemini");
-                if candidate.is_dir() && !dirs_out.contains(&candidate) {
-                    dirs_out.push(candidate);
-                }
-            }
         }
     }
     dirs_out
@@ -636,6 +629,15 @@ pub fn load_brain_transcript_from_dirs(
     }
 
     if let Ok(mut cache) = transcript_cache().lock() {
+        if cache.len() >= MAX_TRANSCRIPT_CACHE_ENTRIES && !cache.contains_key(&path) {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (_, mtime, _))| *mtime)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
         cache.insert(path, (len, mtime_ms, turns.clone()));
     }
 
@@ -704,40 +706,50 @@ pub fn compute_local_token_analytics(gemini_dirs: &[PathBuf]) -> TokenAnalyticsS
                 let rec = match cached_rec {
                     Some(existing) => existing,
                     None => {
-                        let Ok(text) = fs::read_to_string(&tr_path) else {
+                        let Ok(file) = File::open(&tr_path) else {
                             continue;
                         };
+                        let mut reader = BufReader::new(file);
+                        let mut line_buf = String::new();
                         let mut entries = Vec::new();
-                        for line in text.lines() {
-                            if !line.contains("\"input_tokens\"")
-                                && !line.contains("\"output_tokens\"")
+                        while let Ok(bytes_read) = reader.read_line(&mut line_buf) {
+                            if bytes_read == 0 {
+                                break;
+                            }
+                            let line = line_buf.trim_end_matches(['\r', '\n']);
+                            if line.contains("\"input_tokens\"")
+                                || line.contains("\"output_tokens\"")
                             {
-                                continue;
+                                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                                    let it = val
+                                        .get("input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let ot = val
+                                        .get("output_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let ct = val
+                                        .get("cache_read_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    if it > 0 || ot > 0 || ct > 0 {
+                                        let model_name = val
+                                            .get("model")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("other")
+                                            .to_string();
+                                        let ts_ms = val
+                                            .get("created_at")
+                                            .and_then(Value::as_str)
+                                            .and_then(parse_timestamp_ms)
+                                            .unwrap_or(0);
+                                        entries.push((ts_ms, model_name, it, ot, ct));
+                                    }
+                                }
                             }
-                            let Ok(val) = serde_json::from_str::<Value>(line) else {
-                                continue;
-                            };
-                            let it = val.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                            let ot = val.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                            let ct = val
-                                .get("cache_read_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            if it == 0 && ot == 0 && ct == 0 {
-                                continue;
-                            }
-                            let model_name = val
-                                .get("model")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("other")
-                                .to_string();
-                            let ts_ms = val
-                                .get("created_at")
-                                .and_then(Value::as_str)
-                                .and_then(parse_timestamp_ms)
-                                .unwrap_or(0);
-                            entries.push((ts_ms, model_name, it, ot, ct));
+                            line_buf.clear();
                         }
                         let built = FileTokenRecord {
                             len,
@@ -745,6 +757,17 @@ pub fn compute_local_token_analytics(gemini_dirs: &[PathBuf]) -> TokenAnalyticsS
                             entries,
                         };
                         if let Ok(mut cache) = token_usage_cache().lock() {
+                            if cache.len() >= MAX_TOKEN_USAGE_CACHE_ENTRIES
+                                && !cache.contains_key(&tr_path)
+                            {
+                                if let Some(oldest_key) = cache
+                                    .iter()
+                                    .min_by_key(|(_, rec)| rec.mtime_ms)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    cache.remove(&oldest_key);
+                                }
+                            }
                             cache.insert(tr_path, built.clone());
                         }
                         built

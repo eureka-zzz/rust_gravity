@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -43,6 +43,8 @@ struct WarmProcess {
     last_activity: Arc<StdMutex<Instant>>,
     cancelled: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    reader_finished: Arc<AtomicBool>,
+    reader_done: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -136,8 +138,17 @@ impl SessionManager {
         }
         wp.alive.store(false, Ordering::SeqCst);
         drop(wp.stdin.take());
-        let mut child = wp.child.lock().await;
-        let _ = child.kill().await;
+        {
+            let mut child = wp.child.lock().await;
+            let _ = child.kill().await;
+        }
+        // Deterministically wait for the stdout reader task to finish persisting any active turn
+        if !wp.reader_finished.load(Ordering::SeqCst) {
+            let notified = wp.reader_done.notified();
+            if !wp.reader_finished.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+            }
+        }
     }
 
     fn resolve_session_cwd(&self, project_id: Option<&str>) -> Result<PathBuf, String> {
@@ -201,7 +212,6 @@ impl SessionManager {
         }
         if let Some(old) = guard.take() {
             Self::terminate_warm(old, true).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let fresh_agy_conv_id = self
             .storage
@@ -252,8 +262,6 @@ impl SessionManager {
                     if let Some(old) = guard.take() {
                         Self::terminate_warm(old, true).await;
                     }
-                    // Yield briefly so reader task finalizes Turn 1 into transcript first
-                    tokio::time::sleep(Duration::from_millis(35)).await;
                     // Refresh conv in case agy_conversation_id was bound during Turn 1
                     if let Some(fresh_conv) = self.storage.get_conversation(&local_id)? {
                         conv = fresh_conv;
@@ -264,7 +272,6 @@ impl SessionManager {
             }
         } else if let Some(old) = guard.take() {
             Self::terminate_warm(old, true).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
             if let Some(fresh_conv) = self.storage.get_conversation(&local_id)? {
                 conv = fresh_conv;
             }
@@ -398,6 +405,8 @@ impl SessionManager {
         let last_activity = Arc::new(StdMutex::new(Instant::now()));
         let cancelled = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::new(Notify::new());
 
         // Capture last stderr line in case process exits immediately with auth/flag error
         let last_stderr = Arc::new(StdMutex::new(String::new()));
@@ -427,6 +436,8 @@ impl SessionManager {
             let alive_clone = alive.clone();
             let child_clone = child_arc.clone();
             let stderr_clone = last_stderr.clone();
+            let reader_finished_clone = reader_finished.clone();
+            let reader_done_clone = reader_done.clone();
 
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
@@ -677,6 +688,8 @@ impl SessionManager {
                         error: err_msg,
                     });
                 }
+                reader_finished_clone.store(true, Ordering::SeqCst);
+                reader_done_clone.notify_waiters();
             });
         }
 
@@ -728,6 +741,8 @@ impl SessionManager {
             last_activity,
             cancelled,
             alive,
+            reader_finished,
+            reader_done,
         })
     }
 }

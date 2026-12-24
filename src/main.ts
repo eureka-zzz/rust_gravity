@@ -1518,7 +1518,7 @@ export async function mountApp(
           const pid = target.getAttribute("data-project-id");
           if (pid) {
             collapsedProjects[pid] = !collapsedProjects[pid];
-            renderFullShell();
+            refreshSidebarOnly();
           }
           break;
         }
@@ -1921,7 +1921,7 @@ export async function mountApp(
           modelMenu.open = false;
           modelMenu.activeSubmenu = null;
           await applyComposerConfig(chosenModel, chosenEffort, currentMode);
-          renderFullShell(true);
+          root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
           break;
         }
         case "open-usage": {
@@ -2602,7 +2602,10 @@ export async function mountApp(
         case "refresh-models": {
           const models = await client.refreshModels();
           state = { ...state, models };
-          renderFullShell();
+          refreshModelMenuSlot();
+          if (state.settingsOpen) {
+            refreshSettingsOnly();
+          }
           break;
         }
         case "refresh-usage-now": {
@@ -2636,7 +2639,7 @@ export async function mountApp(
             | "list"
             | "compact";
           settingsAux.maintenanceText = `Running agy conversations ${op}...`;
-          renderFullShell();
+          refreshSettingsOnly();
           try {
             settingsAux.maintenanceText =
               await client.conversationsMaintenance(op);
@@ -2644,7 +2647,7 @@ export async function mountApp(
             settingsAux.maintenanceText =
               err instanceof Error ? err.message : String(err);
           }
-          renderFullShell();
+          refreshSettingsOnly();
           break;
         }
       }
@@ -2658,7 +2661,7 @@ export async function mountApp(
               err instanceof Error ? err.message : String(err),
           },
         };
-        renderFullShell();
+        refreshChatAreaOnly();
       }
     }
   };

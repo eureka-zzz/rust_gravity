@@ -14,6 +14,7 @@ import {
   parseTokenAnalyticsFromRawText,
 } from "./ui/token_analytics";
 import { renderQrCodeSvg } from "./ui/qr";
+import { groupModelsByFamily } from "./ui/composer";
 import { resolveRemoteControlUrl } from "./ui/settings_modal";
 import { THEME_PRESETS } from "./ui/theme_audio";
 
@@ -151,5 +152,28 @@ describe("Token Analytics parser and theme presets", () => {
     expect(svg).toContain('width="204"');
     expect(svg).toContain('class="rg-qr-svg-large"');
     expect(svg).toContain("<path fill=\"#0b0c0f\"");
+  });
+});
+
+describe("Model family thinking effort completion", () => {
+  it("completes official Antigravity GUI thinking effort ranges per model family", () => {
+    const partial = [
+      { id: "gemini-4-neon-high", display_name: "Gemini 4 Neon (High)", family_label: "Gemini 4 Neon", effort: "high" },
+      { id: "gemini-4-carbon-high", display_name: "Gemini 4 Carbon (High)", family_label: "Gemini 4 Carbon", effort: "high" },
+      { id: "gemini-4-helium-high", display_name: "Gemini 4 Helium (High)", family_label: "Gemini 4 Helium", effort: "high" },
+      { id: "gemini-4-hydrogen-high", display_name: "Gemini 4 Hydrogen (High)", family_label: "Gemini 4 Hydrogen", effort: "high" },
+      { id: "claude-opus-5-5-high", display_name: "Claude Opus 5.5 (High)", family_label: "Claude Opus 5.5", effort: "high" },
+      { id: "claude-sonnet-5-5-high", display_name: "Claude Sonnet 5.5 (High)", family_label: "Claude Sonnet 5.5", effort: "high" },
+    ];
+    const groups = groupModelsByFamily(partial);
+    const byFamily = Object.fromEntries(
+      groups.map((g) => [g.familyLabel, g.entries.map((e) => e.effort)]),
+    );
+    expect(byFamily["Gemini 4 Neon"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(byFamily["Gemini 4 Carbon"]).toEqual(["low", "medium", "high"]);
+    expect(byFamily["Gemini 4 Helium"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(byFamily["Gemini 4 Hydrogen"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(byFamily["Claude Opus 5.5"]).toEqual(["low", "medium", "high"]);
+    expect(byFamily["Claude Sonnet 5.5"]).toEqual(["low", "medium", "high"]);
   });
 });

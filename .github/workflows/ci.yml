@@ -2,7 +2,7 @@ name: CI & Cross-Platform Build
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main", "testing", "feat/**"]
   pull_request:
   workflow_dispatch:
 

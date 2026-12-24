@@ -71,9 +71,17 @@ fn split_family_and_effort(display_name: &str) -> (String, Option<String>) {
         if trimmed.ends_with(')') && open_idx > 0 {
             let inside = trimmed[open_idx + 1..trimmed.len() - 1].trim();
             let lower = inside.to_ascii_lowercase();
-            if matches!(lower.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+            let normalized = match lower.as_str() {
+                "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "xhigh" | "extra high" | "extra_high" | "extra-high" | "extra" => Some("xhigh"),
+                "max" => Some("max"),
+                _ => None,
+            };
+            if let Some(eff) = normalized {
                 let family = trimmed[..open_idx].trim().to_string();
-                return (family, Some(lower));
+                return (family, Some(eff.to_string()));
             }
         }
     }
@@ -127,14 +135,27 @@ pub fn parse_models_output(raw: &str) -> Vec<ModelEntry> {
 
 pub fn fallback_models() -> Vec<ModelEntry> {
     let defaults = [
-        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
-        ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
-        ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
-        ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
-        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+        ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
         ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+        ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+        ("gemini-4-helium-low", "Gemini 4 Helium (Low)"),
+        ("gemini-4-helium-medium", "Gemini 4 Helium (Medium)"),
+        ("gemini-4-helium-high", "Gemini 4 Helium (High)"),
+        ("gemini-4-helium-xhigh", "Gemini 4 Helium (XHigh)"),
+        ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+        ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+        ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+        ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
         ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+        ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
     ];
     defaults
         .into_iter()
@@ -895,45 +916,125 @@ pub async fn toggle_agy_plugin(
     run_agy_short(&bin, &["plugin", verb, trimmed], 15).await
 }
 
+#[cfg(target_os = "windows")]
+mod win_sleep {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+
+    pub struct WinSleepGuard {
+        stop_tx: Option<std::sync::mpsc::Sender<()>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WinSleepGuard {
+        pub fn start() -> Self {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let join = std::thread::Builder::new()
+                .name("rg-sleep-inhibitor".to_string())
+                .spawn(move || {
+                    // SAFETY: SetThreadExecutionState is a standard kernel32 API taking a u32 bitmask.
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                    }
+                    let _ = rx.recv();
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS);
+                    }
+                })
+                .ok();
+            Self {
+                stop_tx: Some(tx),
+                join,
+            }
+        }
+    }
+
+    impl Drop for WinSleepGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SleepInhibitorManager {
+    #[cfg(not(target_os = "windows"))]
     child: Mutex<Option<Child>>,
+    #[cfg(target_os = "windows")]
+    guard: Mutex<Option<win_sleep::WinSleepGuard>>,
 }
 
 impl SleepInhibitorManager {
     pub fn new() -> Self {
-        Self {
-            child: Mutex::new(None),
-        }
+        Self::default()
     }
 
     pub async fn apply(&self, enable: bool) {
-        let mut slot = self.child.lock().await;
-        if !enable {
-            if let Some(mut existing) = slot.take() {
-                let _ = existing.kill().await;
-            }
-            return;
-        }
-        if slot.is_some() {
-            return;
-        }
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "windows")]
         {
-            let mut cmd = Command::new("systemd-inhibit");
-            cmd.args([
-                "--what=idle:sleep",
-                "--who=RustGravity",
-                "--why=Prevent_sleep_while_RustGravity_is_running",
-                "sleep",
-                "2147483647",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-            if let Ok(child) = cmd.spawn() {
-                *slot = Some(child);
+            let mut slot = self.guard.lock().await;
+            if !enable {
+                slot.take();
+                return;
+            }
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(win_sleep::WinSleepGuard::start());
+            return;
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut slot = self.child.lock().await;
+            if !enable {
+                if let Some(mut existing) = slot.take() {
+                    let _ = existing.kill().await;
+                }
+                return;
+            }
+            if slot.is_some() {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut cmd = Command::new("systemd-inhibit");
+                cmd.args([
+                    "--what=idle:sleep",
+                    "--who=RustGravity",
+                    "--why=Prevent_sleep_while_RustGravity_is_running",
+                    "sleep",
+                    "2147483647",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+                if let Ok(child) = cmd.spawn() {
+                    *slot = Some(child);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut cmd = Command::new("caffeinate");
+                cmd.args(["-di"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(child) = cmd.spawn() {
+                    *slot = Some(child);
+                }
             }
         }
     }

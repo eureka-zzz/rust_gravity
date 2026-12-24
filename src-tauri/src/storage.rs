@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -16,19 +16,9 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn resolve_default_data_dir() -> PathBuf {
-    let hdd_home = Path::new("/mnt/hdd/home/mukti");
-    if hdd_home.is_dir() && is_dir_writable(hdd_home) {
-        return hdd_home.join(".local/share/rustgravity");
-    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("rustgravity")
-}
-
-fn is_dir_writable(dir: &Path) -> bool {
-    fs::metadata(dir)
-        .map(|m| !m.permissions().readonly())
-        .unwrap_or(false)
 }
 
 fn validate_id(id: &str) -> Result<(), String> {
@@ -63,7 +53,7 @@ struct StorageMemCache {
 
 pub struct Storage {
     root: PathBuf,
-    cache: Mutex<StorageMemCache>,
+    cache: RwLock<StorageMemCache>,
 }
 
 impl Storage {
@@ -72,7 +62,7 @@ impl Storage {
             .map_err(|e| format!("Failed to create storage directories at {}: {e}", root.display()))?;
         Ok(Self {
             root,
-            cache: Mutex::new(StorageMemCache::default()),
+            cache: RwLock::new(StorageMemCache::default()),
         })
     }
 
@@ -157,24 +147,27 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
-        if let Some(ref settings) = cache.settings {
-            return Ok(settings.clone());
+        {
+            let cache = self.cache.read().map_err(|_| "Storage lock poisoned".to_string())?;
+            if let Some(ref settings) = cache.settings {
+                return Ok(settings.clone());
+            }
         }
         let mut settings: AppSettings = self.read_json_or_recover(&self.settings_path())?;
         if settings.data_dir.trim().is_empty() {
             settings.data_dir = self.root.to_string_lossy().to_string();
         }
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         cache.settings = Some(settings.clone());
         Ok(settings)
     }
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
         let mut normalized = s.clone();
         if normalized.data_dir.trim().is_empty() {
             normalized.data_dir = self.root.to_string_lossy().to_string();
         }
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         self.write_json_atomic(&self.settings_path(), &normalized, true)?;
         cache.settings = Some(normalized);
         Ok(())
@@ -208,7 +201,13 @@ impl Storage {
     }
 
     pub fn list_projects(&self) -> Result<Vec<Project>, String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        {
+            let cache = self.cache.read().map_err(|_| "Storage lock poisoned".to_string())?;
+            if let Some(ref projects) = cache.projects {
+                return Ok(projects.clone());
+            }
+        }
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         Ok(self.ensure_projects_cached(&mut cache)?.clone())
     }
 
@@ -227,7 +226,7 @@ impl Storage {
             .to_string();
         let canonical = normalize_canonical_path(&raw_canonical);
 
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         let projects = self.ensure_projects_cached(&mut cache)?;
         if let Some(existing) = projects.iter().find(|proj| proj.path == canonical) {
             return Ok(existing.clone());
@@ -252,7 +251,7 @@ impl Storage {
     }
 
     pub fn remove_project(&self, project_id: &str) -> Result<(), String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         {
             let projects = self.ensure_projects_cached(&mut cache)?;
             projects.retain(|p| p.id != project_id);
@@ -277,14 +276,28 @@ impl Storage {
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationMeta>, String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        {
+            let cache = self.cache.read().map_err(|_| "Storage lock poisoned".to_string())?;
+            if let Some(ref existing) = cache.conversations {
+                let mut convs = existing.clone();
+                convs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                return Ok(convs);
+            }
+        }
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         let mut convs = self.ensure_convs_cached(&mut cache)?.clone();
         convs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         Ok(convs)
     }
 
     pub fn get_conversation(&self, local_id: &str) -> Result<Option<ConversationMeta>, String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        {
+            let cache = self.cache.read().map_err(|_| "Storage lock poisoned".to_string())?;
+            if let Some(ref convs) = cache.conversations {
+                return Ok(convs.iter().find(|c| c.local_id == local_id).cloned());
+            }
+        }
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         let convs = self.ensure_convs_cached(&mut cache)?;
         Ok(convs.iter().find(|c| c.local_id == local_id).cloned())
     }
@@ -297,30 +310,33 @@ impl Storage {
         effort: &str,
         mode: ExecutionMode,
     ) -> Result<ConversationMeta, String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
-        let convs = self.ensure_convs_cached(&mut cache)?;
-        let ts = now_ms();
-        let clean_title = if title.trim().is_empty() {
-            "New Conversation"
-        } else {
-            title.trim()
+        let meta = {
+            let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
+            let convs = self.ensure_convs_cached(&mut cache)?;
+            let ts = now_ms();
+            let clean_title = if title.trim().is_empty() {
+                "New Conversation"
+            } else {
+                title.trim()
+            };
+            let meta = ConversationMeta {
+                local_id: Uuid::new_v4().to_string(),
+                agy_conversation_id: None,
+                project_id,
+                title: clean_title.to_string(),
+                pinned: false,
+                created_at_ms: ts,
+                updated_at_ms: ts,
+                model: model.to_string(),
+                effort: effort.to_string(),
+                mode,
+                last_usage: None,
+            };
+            convs.push(meta.clone());
+            let snapshot = convs.clone();
+            self.write_json_atomic(&self.conversations_path(), &snapshot, true)?;
+            meta
         };
-        let meta = ConversationMeta {
-            local_id: Uuid::new_v4().to_string(),
-            agy_conversation_id: None,
-            project_id,
-            title: clean_title.to_string(),
-            pinned: false,
-            created_at_ms: ts,
-            updated_at_ms: ts,
-            model: model.to_string(),
-            effort: effort.to_string(),
-            mode,
-            last_usage: None,
-        };
-        convs.push(meta.clone());
-        let snapshot = convs.clone();
-        self.write_json_atomic(&self.conversations_path(), &snapshot, true)?;
 
         let empty_transcript = Transcript {
             local_id: meta.local_id.clone(),
@@ -333,7 +349,7 @@ impl Storage {
 
     pub fn update_conversation(&self, meta: ConversationMeta) -> Result<ConversationMeta, String> {
         validate_id(&meta.local_id)?;
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         let convs = self.ensure_convs_cached(&mut cache)?;
         if let Some(slot) = convs.iter_mut().find(|c| c.local_id == meta.local_id) {
             *slot = meta.clone();
@@ -347,24 +363,26 @@ impl Storage {
 
     pub fn delete_conversation(&self, local_id: &str) -> Result<(), String> {
         let t_path = self.transcript_path(local_id)?;
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
-        let removed_agy_id = {
-            let convs = self.ensure_convs_cached(&mut cache)?;
-            let removed = convs
-                .iter()
-                .find(|c| c.local_id == local_id)
-                .and_then(|c| c.agy_conversation_id.clone());
-            convs.retain(|c| c.local_id != local_id);
-            let snapshot = convs.clone();
-            self.write_json_atomic(&self.conversations_path(), &snapshot, true)?;
-            removed
-        };
-        if let Some(agy_id) = removed_agy_id {
-            let dismissed = self.ensure_dismissed_cached(&mut cache)?;
-            if !dismissed.contains(&agy_id) {
-                dismissed.push(agy_id);
-                let snapshot = dismissed.clone();
-                let _ = self.write_json_atomic(&self.dismissed_agy_ids_path(), &snapshot, true);
+        {
+            let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
+            let removed_agy_id = {
+                let convs = self.ensure_convs_cached(&mut cache)?;
+                let removed = convs
+                    .iter()
+                    .find(|c| c.local_id == local_id)
+                    .and_then(|c| c.agy_conversation_id.clone());
+                convs.retain(|c| c.local_id != local_id);
+                let snapshot = convs.clone();
+                self.write_json_atomic(&self.conversations_path(), &snapshot, true)?;
+                removed
+            };
+            if let Some(agy_id) = removed_agy_id {
+                let dismissed = self.ensure_dismissed_cached(&mut cache)?;
+                if !dismissed.contains(&agy_id) {
+                    dismissed.push(agy_id);
+                    let snapshot = dismissed.clone();
+                    let _ = self.write_json_atomic(&self.dismissed_agy_ids_path(), &snapshot, true);
+                }
             }
         }
         if t_path.exists() {
@@ -378,7 +396,7 @@ impl Storage {
         imported_projects: Vec<Project>,
         imported_convs: Vec<ConversationMeta>,
     ) -> Result<(), String> {
-        let mut cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
+        let mut cache = self.cache.write().map_err(|_| "Storage lock poisoned".to_string())?;
         let dismissed = self.ensure_dismissed_cached(&mut cache)?.clone();
 
         let mut project_id_remap = std::collections::HashMap::<String, String>::new();
@@ -452,7 +470,6 @@ impl Storage {
 
     pub fn load_transcript(&self, local_id: &str) -> Result<Transcript, String> {
         let t_path = self.transcript_path(local_id)?;
-        let _cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
         if !t_path.exists() {
             return Ok(Transcript {
                 local_id: local_id.to_string(),
@@ -476,7 +493,6 @@ impl Storage {
 
     pub fn save_transcript(&self, t: &Transcript) -> Result<(), String> {
         let t_path = self.transcript_path(&t.local_id)?;
-        let _cache = self.cache.lock().map_err(|_| "Storage lock poisoned".to_string())?;
         self.write_json_atomic(&t_path, t, false)
     }
 
