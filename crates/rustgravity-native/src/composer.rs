@@ -67,6 +67,31 @@ pub enum ComposerAction {
     RemoveAttachedImage(usize),
 }
 
+/// Continues bullet list automatically when the user presses Shift+Enter on a bulleted line:
+/// - If previous line is `• some text`, appends `• ` on the new line.
+/// - If previous line is an empty `• `, removes the empty bullet so user exits the list cleanly.
+fn handle_shift_enter_bullet_continuation(draft: &mut String) {
+    if !draft.ends_with('\n') {
+        return;
+    }
+    let without_last_nl = &draft[..draft.len() - 1];
+    let prev_line = without_last_nl.rsplit('\n').next().unwrap_or("");
+    let indent_len = prev_line.len() - prev_line.trim_start_matches(' ').len();
+    let indent = prev_line[..indent_len].to_string();
+    let rest = &prev_line[indent_len..];
+
+    if let Some(after_bullet) = rest.strip_prefix("• ") {
+        if after_bullet.trim().is_empty() {
+            // Exit bullet list cleanly on empty bullet line
+            let cut = without_last_nl.len().saturating_sub(prev_line.len());
+            draft.truncate(cut);
+        } else {
+            draft.push_str(&indent);
+            draft.push_str("• ");
+        }
+    }
+}
+
 /// Realtime in-place text formatting directly inside the message input (no separate preview box):
 /// typing `- ` or `* ` at line start immediately transforms into `• ` (bullet dot).
 fn apply_inline_text_transforms(draft: &mut String) {
@@ -574,6 +599,9 @@ pub fn render_composer(
                             let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
                             let shift = ui.input(|i| i.modifiers.shift);
                             let cmd = ui.input(|i| i.modifiers.command);
+                            if enter_pressed && shift {
+                                handle_shift_enter_bullet_continuation(&mut state.draft_text);
+                            }
                             let should_send = match state.settings.send_key {
                                 SendKey::Enter => enter_pressed && !shift,
                                 SendKey::CtrlEnter => enter_pressed && cmd,

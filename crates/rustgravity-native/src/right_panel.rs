@@ -1,5 +1,5 @@
 use crate::state::{format_relative_age, NativeAppState, RightPanelTab};
-use crate::theme::{card_frame, mini_icon_button, status_pill, IconKind};
+use crate::theme::{card_frame, status_pill, windows_close_button};
 use egui::{Color32, RichText, ScrollArea, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use rustgravity_core::models::{StepKind, StepStatus};
@@ -51,7 +51,7 @@ pub fn render_right_panel(
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if mini_icon_button(ui, p, IconKind::Close, "Close Panel").clicked() {
+                    if windows_close_button(ui, p, "Close Panel").clicked() {
                         action = Some(RightPanelAction::Close);
                     }
                 });

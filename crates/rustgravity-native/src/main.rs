@@ -1257,12 +1257,6 @@ impl eframe::App for RustGravityNativeApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("RustGravity")
-                            .strong()
-                            .small()
-                            .color(p.text_secondary),
-                    );
                     if ui.small_button("Workspace").clicked() {
                         self.spawn_pick_project_folder();
                     }
@@ -1308,7 +1302,13 @@ impl eframe::App for RustGravityNativeApp {
                         } else if !self.state.agy_health.authenticated {
                             status_pill(ui, "Sign in", p.accent_amber);
                         } else if let Some(ver) = &self.state.agy_health.version {
-                            status_pill(ui, &format!("agy {ver}"), p.accent_green);
+                            let clean_ver = ver
+                                .trim()
+                                .trim_start_matches("agy")
+                                .trim()
+                                .trim_start_matches('v')
+                                .trim();
+                            status_pill(ui, clean_ver, p.accent_green);
                         }
                     });
                 });
@@ -1323,6 +1323,19 @@ impl eframe::App for RustGravityNativeApp {
                     self.focus_composer_next = true;
                 }
                 SidebarAction::AddProject => self.spawn_pick_project_folder(),
+                SidebarAction::RemoveProject(pid) => {
+                    if self.storage.remove_project(&pid).is_ok() {
+                        self.state.projects.retain(|p| p.id != pid);
+                        for c in &mut self.state.conversations {
+                            if c.project_id.as_deref() == Some(pid.as_str()) {
+                                c.project_id = None;
+                            }
+                        }
+                        if self.state.active_project_id.as_deref() == Some(pid.as_str()) {
+                            self.state.active_project_id = None;
+                        }
+                    }
+                }
                 SidebarAction::SelectProject {
                     project_id,
                     first_conv_id,
@@ -1422,7 +1435,25 @@ impl eframe::App for RustGravityNativeApp {
             match chat_act {
                 ChatAction::ExpandSidebar => self.state.sidebar_open = true,
                 ChatAction::NewChatInProject(pid) => {
-                    self.create_conversation_for_project(pid);
+                    // Only create a new conversation if the active one already has messages
+                    // or belongs to a different project (avoid spawning duplicate empty chats).
+                    let active_is_empty_same_proj = self
+                        .state
+                        .active_conversation()
+                        .map(|c| {
+                            let same_proj = c.project_id == pid;
+                            let is_empty = self
+                                .state
+                                .transcripts
+                                .get(&c.local_id)
+                                .map(|t| t.turns.is_empty())
+                                .unwrap_or(true);
+                            same_proj && is_empty
+                        })
+                        .unwrap_or(false);
+                    if !active_is_empty_same_proj {
+                        self.create_conversation_for_project(pid);
+                    }
                     self.focus_composer_next = true;
                 }
                 ChatAction::ToggleOverview => {

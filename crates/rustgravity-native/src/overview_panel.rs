@@ -1,5 +1,5 @@
 use crate::state::{format_relative_age, NativeAppState, RightPanelTab};
-use crate::theme::{card_frame, icon_button, mini_icon_button, status_pill, IconKind};
+use crate::theme::{card_frame, icon_button, status_pill, windows_close_button, IconKind};
 use egui::{Align2, Area, Id, Order, RichText, Ui};
 use rustgravity_core::models::{StepKind, StepStatus, Transcript};
 
@@ -224,7 +224,7 @@ pub fn render_floating_overview(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Overview").strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if mini_icon_button(ui, p, IconKind::Close, "Close Overview").clicked() {
+                        if windows_close_button(ui, p, "Close Overview").clicked() {
                             action = Some(OverviewAction::CloseOverview);
                         }
                     });

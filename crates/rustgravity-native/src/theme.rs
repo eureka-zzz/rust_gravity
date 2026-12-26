@@ -233,6 +233,8 @@ pub enum IconKind {
     StarOutline,
     StarFilled,
     Edit,
+    Trash,
+    Folder,
     Settings,
     SendUp,
     StopSquare,
@@ -271,6 +273,27 @@ pub fn icon_button(
     };
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
     paint_icon_in_rect(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+/// Windows-style wide top-right close button (42x26px hit area, red hover fill, crisp X icon).
+pub fn windows_close_button(ui: &mut Ui, p: Palette, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 26.0), Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(232, 17, 35)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    }
+    let fg = if resp.hovered() {
+        Color32::WHITE
+    } else {
+        p.text_muted
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.0));
+    paint_icon_in_rect(ui.painter(), icon_rect, IconKind::Close, fg);
     resp.on_hover_text(tooltip)
 }
 
@@ -380,16 +403,77 @@ pub fn paint_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: IconKind, c
             painter.line_segment([pos2(l + m, t + m), pos2(r - m, b - m)], s);
             painter.line_segment([pos2(r - m, t + m), pos2(l + m, b - m)], s);
         }
-        IconKind::StarOutline => {
-            painter.circle_stroke(c, w * 0.34, s);
-        }
-        IconKind::StarFilled => {
-            painter.circle_filled(c, w * 0.34, color);
+        IconKind::StarOutline | IconKind::StarFilled => {
+            // Proper 5-point star polygon
+            let outer_r = w * 0.44;
+            let inner_r = w * 0.20;
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0);
+                let rad = if i % 2 == 0 { outer_r } else { inner_r };
+                pts.push(pos2(c.x + rad * angle.cos(), c.y + rad * angle.sin()));
+            }
+            if matches!(icon, IconKind::StarFilled) {
+                // Fill with triangles from center (concave star safe!)
+                let mut mesh = egui::Mesh::default();
+                let center_idx = mesh.vertices.len() as u32;
+                mesh.colored_vertex(c, color);
+                for pt in &pts {
+                    mesh.colored_vertex(*pt, color);
+                }
+                for i in 0..10u32 {
+                    mesh.add_triangle(center_idx, center_idx + 1 + i, center_idx + 1 + ((i + 1) % 10));
+                }
+                painter.add(egui::Shape::mesh(mesh));
+            } else {
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.3, color)));
+            }
         }
         IconKind::Edit => {
-            let m = w * 0.2;
-            painter.line_segment([pos2(l + m, b - m), pos2(r - m, t + m)], s);
-            painter.line_segment([pos2(l + m, b - m), pos2(l + m + 3.0, b - m)], s);
+            // Clear angled pencil silhouette with tip & body
+            let pts = vec![
+                pos2(l + w * 0.14, b - h * 0.14),
+                pos2(l + w * 0.22, b - h * 0.38),
+                pos2(r - w * 0.30, t + h * 0.14),
+                pos2(r - w * 0.14, t + h * 0.30),
+                pos2(l + w * 0.38, b - h * 0.22),
+            ];
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.3, color)));
+        }
+        IconKind::Trash => {
+            // Clear trash can icon (lid + body + vertical ribs)
+            let st = Stroke::new(1.3, color);
+            let lid_y = t + h * 0.24;
+            painter.line_segment([pos2(l + w * 0.16, lid_y), pos2(r - w * 0.16, lid_y)], st);
+            painter.line_segment(
+                [pos2(c.x - w * 0.14, t + h * 0.12), pos2(c.x + w * 0.14, t + h * 0.12)],
+                st,
+            );
+            let body = Rect::from_min_max(
+                pos2(l + w * 0.24, lid_y),
+                pos2(r - w * 0.24, b - h * 0.12),
+            );
+            painter.rect_stroke(body, Rounding::same(1.5), st);
+            painter.line_segment(
+                [pos2(c.x - w * 0.10, lid_y + h * 0.14), pos2(c.x - w * 0.10, b - h * 0.22)],
+                st,
+            );
+            painter.line_segment(
+                [pos2(c.x + w * 0.10, lid_y + h * 0.14), pos2(c.x + w * 0.10, b - h * 0.22)],
+                st,
+            );
+        }
+        IconKind::Folder => {
+            let st = Stroke::new(1.3, color);
+            let pts = vec![
+                pos2(l + w * 0.12, t + h * 0.22),
+                pos2(l + w * 0.42, t + h * 0.22),
+                pos2(l + w * 0.52, t + h * 0.34),
+                pos2(r - w * 0.12, t + h * 0.34),
+                pos2(r - w * 0.12, b - h * 0.16),
+                pos2(l + w * 0.12, b - h * 0.16),
+            ];
+            painter.add(egui::Shape::closed_line(pts, st));
         }
         IconKind::Settings => {
             painter.circle_stroke(c, w * 0.34, s);

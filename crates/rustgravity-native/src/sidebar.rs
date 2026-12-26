@@ -11,6 +11,7 @@ pub enum SidebarAction {
     ToggleSidebar,
     NewConversation(Option<String>),
     AddProject,
+    RemoveProject(String),
     SelectProject {
         project_id: String,
         first_conv_id: Option<String>,
@@ -265,15 +266,28 @@ pub fn render_sidebar(
                                     let is_active_proj =
                                         active_proj_id.as_deref() == Some(proj.id.as_str());
 
-                                    let row_bg = if is_active_proj {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                    let proj_row_id =
+                                        ui.make_persistent_id(format!("proj_row_{}", proj.id));
+                                    let proj_hovered = ui.ctx().data(|d| {
+                                        d.get_temp::<bool>(proj_row_id).unwrap_or(false)
+                                    });
+                                    let row_bg = if proj_hovered {
+                                        p.bg_pill_hover
+                                    } else if is_active_proj {
+                                        p.bg_pill
                                     } else {
-                                        Color32::TRANSPARENT
+                                        p.bg_elevated
                                     };
-                                    egui::Frame::none()
+                                    let row_stroke = if proj_hovered || is_active_proj {
+                                        p.border_composer
+                                    } else {
+                                        p.border_card
+                                    };
+                                    let proj_frame = egui::Frame::none()
                                         .fill(row_bg)
-                                        .rounding(Rounding::same(6.0))
-                                        .inner_margin(Margin::symmetric(4.0, 3.0))
+                                        .stroke(Stroke::new(1.0, row_stroke))
+                                        .rounding(Rounding::same(7.0))
+                                        .inner_margin(Margin::symmetric(6.0, 5.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 let open_t = ui.ctx().animate_bool(
@@ -325,6 +339,16 @@ pub fn render_sidebar(
                                                         ),
                                                     );
                                                 }
+                                                paint_icon(
+                                                    ui,
+                                                    IconKind::Folder,
+                                                    13.0,
+                                                    if is_active_proj || proj_hovered {
+                                                        p.accent_blue
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
@@ -352,19 +376,22 @@ pub fn render_sidebar(
                                                                 let lbl = Label::new(
                                                                     RichText::new(&proj.name)
                                                                         .strong()
-                                                                        .color(if is_active_proj {
-                                                                            p.text_primary
-                                                                        } else {
-                                                                            p.text_secondary
-                                                                        }),
+                                                                        .color(
+                                                                            if is_active_proj
+                                                                                || proj_hovered
+                                                                            {
+                                                                                p.text_primary
+                                                                            } else {
+                                                                                p.text_secondary
+                                                                            },
+                                                                        ),
                                                                 )
                                                                 .truncate()
                                                                 .sense(Sense::click());
-                                                                if ui
+                                                                let lbl_resp = ui
                                                                     .add(lbl)
-                                                                    .on_hover_text(&proj.path)
-                                                                    .clicked()
-                                                                {
+                                                                    .on_hover_text(&proj.path);
+                                                                if lbl_resp.clicked() {
                                                                     action = Some(
                                                                         SidebarAction::SelectProject {
                                                                             project_id: proj
@@ -379,12 +406,45 @@ pub fn render_sidebar(
                                                                         },
                                                                     );
                                                                 }
+                                                                lbl_resp.context_menu(|ui| {
+                                                                    if ui
+                                                                        .button("New Chat in Project")
+                                                                        .clicked()
+                                                                    {
+                                                                        action = Some(
+                                                                            SidebarAction::NewConversation(
+                                                                                Some(proj.id.clone()),
+                                                                            ),
+                                                                        );
+                                                                        ui.close_menu();
+                                                                    }
+                                                                    ui.separator();
+                                                                    if ui
+                                                                        .button(
+                                                                            RichText::new(
+                                                                                "Delete Project",
+                                                                            )
+                                                                            .color(p.accent_red),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        action = Some(
+                                                                            SidebarAction::RemoveProject(
+                                                                                proj.id.clone(),
+                                                                            ),
+                                                                        );
+                                                                        ui.close_menu();
+                                                                    }
+                                                                });
                                                             },
                                                         );
                                                     },
                                                 );
                                             });
                                         });
+                                    let is_hov_now = proj_frame.response.hovered()
+                                        || ui.rect_contains_pointer(proj_frame.response.rect);
+                                    ui.ctx().data_mut(|d| d.insert_temp(proj_row_id, is_hov_now));
 
                                     if !is_collapsed {
                                         ui.indent(format!("proj_convs_{}", proj.id), |ui| {
@@ -466,7 +526,7 @@ fn render_conv_row(
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if was_hovered {
-                        if mini_icon_button(ui, p, IconKind::Close, "Delete").clicked() {
+                        if mini_icon_button(ui, p, IconKind::Trash, "Delete").clicked() {
                             *action = Some(SidebarAction::DeleteConversation(
                                 conv.local_id.clone(),
                             ));
@@ -499,19 +559,52 @@ fn render_conv_row(
                         }
                     }
 
+                    // Fill remaining left width as clickable conversation selector + right-click context menu
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let rem_w = ui.available_width().max(24.0);
                         ui.vertical(|ui| {
+                            ui.set_min_width(rem_w);
                             let rich = if is_active {
                                 RichText::new(&conv.title).strong().color(p.text_primary)
                             } else {
                                 RichText::new(&conv.title).color(p.text_secondary)
                             };
-                            let lbl = Label::new(rich).truncate().sense(Sense::click());
-                            if ui.add(lbl).clicked() {
+                            let lbl_resp = ui.add(
+                                Label::new(rich).truncate().sense(Sense::click()),
+                            );
+                            if lbl_resp.clicked() {
                                 *action = Some(SidebarAction::SelectConversation(
                                     conv.local_id.clone(),
                                 ));
                             }
+                            lbl_resp.context_menu(|ui| {
+                                if ui
+                                    .button(if conv.pinned { "Unpin" } else { "Pin" })
+                                    .clicked()
+                                {
+                                    *action = Some(SidebarAction::TogglePin(conv.local_id.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Rename").clicked() {
+                                    *action = Some(SidebarAction::StartRename(
+                                        conv.local_id.clone(),
+                                        conv.title.clone(),
+                                    ));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new("Delete Conversation").color(p.accent_red),
+                                    )
+                                    .clicked()
+                                {
+                                    *action = Some(SidebarAction::DeleteConversation(
+                                        conv.local_id.clone(),
+                                    ));
+                                    ui.close_menu();
+                                }
+                            });
                             if let Some(badge) = project_badge {
                                 ui.add(
                                     Label::new(RichText::new(badge).small().color(p.text_muted))
@@ -527,8 +620,4 @@ fn render_conv_row(
     let hovered_now = frame_resp.response.hovered()
         || ui.rect_contains_pointer(frame_resp.response.rect);
     ui.ctx().data_mut(|d| d.insert_temp(row_id, hovered_now));
-
-    if frame_resp.response.interact(Sense::click()).clicked() && action.is_none() {
-        *action = Some(SidebarAction::SelectConversation(conv.local_id.clone()));
-    }
 }

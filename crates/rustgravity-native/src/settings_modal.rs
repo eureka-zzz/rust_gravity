@@ -1,7 +1,7 @@
 use crate::state::{format_compact_tokens, NativeAppState, SettingsTab};
 use crate::theme::{
     card_frame, color_to_hex, draw_qr_code, parse_hex_color, play_native_chime, status_pill,
-    THEME_PRESETS,
+    windows_close_button, THEME_PRESETS,
 };
 use egui::{ProgressBar, RichText, ScrollArea, Ui};
 use rustgravity_core::models::{ExecutionMode, QueueMode, SendKey};
@@ -63,7 +63,7 @@ pub fn render_settings_modal(
     egui::Window::new("Settings")
         .id(egui::Id::new("rg_settings_modal"))
         .order(egui::Order::Foreground)
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .fixed_size([win_w, win_h])
@@ -74,6 +74,17 @@ pub fn render_settings_modal(
                 .stroke(egui::Stroke::new(1.0, palette.border_composer)),
         )
         .show(ctx, |ui| {
+            // Custom header bar with wide Windows-style close button flush at top-right
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").strong().size(15.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if windows_close_button(ui, palette, "Close Settings (Esc)").clicked() {
+                        open = false;
+                    }
+                });
+            });
+            ui.separator();
+
             ui.horizontal_top(|ui| {
                 // Left vertical navigation rail (fixed width, zero feedback loop!)
                 egui::Frame::none()
