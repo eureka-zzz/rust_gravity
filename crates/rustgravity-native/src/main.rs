@@ -1,16 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod model_picker;
 mod right_panel;
 mod settings_modal;
 mod state;
 mod theme;
 
+use crate::model_picker::render_cascading_model_picker;
 use crate::right_panel::{render_right_panel, RightPanelAction};
 use crate::settings_modal::{render_settings_modal, SettingsAction};
 use crate::state::{format_relative_age, BgResult, NativeAppState, RightPanelTab, SettingsTab};
 use crate::theme::{
-    apply_theme, card_frame, composer_pill_frame, play_native_chime, status_pill,
-    user_bubble_frame,
+    apply_theme, card_frame, composer_pill_frame, install_system_fonts, play_native_chime,
+    status_pill, user_bubble_frame,
 };
 use egui::{Color32, Key, RichText, ScrollArea};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -118,6 +120,7 @@ impl RustGravityNativeApp {
             agy_health,
             cached_usage,
         );
+        install_system_fonts(&cc.egui_ctx, &state.settings.font_family);
         state.palette = apply_theme(&cc.egui_ctx, &state.settings);
 
         let mut app = Self {
@@ -578,9 +581,12 @@ impl RustGravityNativeApp {
 
     fn handle_settings_action(&mut self, action: SettingsAction) {
         match action {
-            SettingsAction::SaveSettings => {
+            SettingsAction::SaveSettings { reload_fonts } => {
                 if let Err(e) = self.storage.save_settings(&self.state.settings) {
                     self.state.status_banner = Some(e);
+                }
+                if reload_fonts {
+                    install_system_fonts(&self.egui_ctx, &self.state.settings.font_family);
                 }
                 self.state.palette = apply_theme(&self.egui_ctx, &self.state.settings);
                 let prevent = self.state.settings.prevent_sleep;
@@ -1121,8 +1127,8 @@ impl eframe::App for RustGravityNativeApp {
         if self.state.sidebar_open {
             egui::SidePanel::left("rg_sidebar")
                 .resizable(true)
-                .default_width(268.0)
-                .min_width(215.0)
+                .default_width(264.0)
+                .width_range(190.0..=460.0)
                 .frame(
                     egui::Frame::none()
                         .fill(p.bg_sidebar)
@@ -1130,6 +1136,7 @@ impl eframe::App for RustGravityNativeApp {
                         .inner_margin(egui::Margin::same(10.0)),
                 )
                 .show(ctx, |ui| {
+                    ui.set_clip_rect(ui.max_rect());
                     let new_btn = egui::Button::new(
                         RichText::new("+  New Conversation")
                             .strong()
@@ -1222,19 +1229,6 @@ impl eframe::App for RustGravityNativeApp {
                                     }
                                     let is_active_proj = self.state.active_project_id.as_deref()
                                         == Some(proj.id.as_str());
-                                    if ui
-                                        .selectable_label(
-                                            is_active_proj,
-                                            RichText::new(&proj.name).strong(),
-                                        )
-                                        .clicked()
-                                    {
-                                        if let Some(first) = proj_convs.first() {
-                                            selected_conv = Some(first.local_id.clone());
-                                        } else {
-                                            new_conv_for_proj = Some(Some(proj.id.clone()));
-                                        }
-                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1245,6 +1239,31 @@ impl eframe::App for RustGravityNativeApp {
                                             {
                                                 new_conv_for_proj = Some(Some(proj.id.clone()));
                                             }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let label = egui::Label::new(
+                                                        RichText::new(&proj.name).strong().color(
+                                                            if is_active_proj {
+                                                                p.accent_blue
+                                                            } else {
+                                                                p.text_primary
+                                                            },
+                                                        ),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::click());
+                                                    if ui.add(label).clicked() {
+                                                        if let Some(first) = proj_convs.first() {
+                                                            selected_conv =
+                                                                Some(first.local_id.clone());
+                                                        } else {
+                                                            new_conv_for_proj =
+                                                                Some(Some(proj.id.clone()));
+                                                        }
+                                                    }
+                                                },
+                                            );
                                         },
                                     );
                                 });
@@ -1432,26 +1451,31 @@ impl eframe::App for RustGravityNativeApp {
         let mut next_config: Option<(String, String, ExecutionMode)> = None;
         let mut trigger_send_or_stop = false;
         let mut remove_queued_idx: Option<(String, usize)> = None;
+        let mut composer_pill_rect: Option<egui::Rect> = None;
 
         egui::TopBottomPanel::bottom("rg_composer_panel")
             .resizable(true)
-            .default_height(132.0)
-            .min_height(104.0)
+            .default_height(152.0)
+            .min_height(118.0)
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_canvas)
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
-                // Centered pill column (matches Antigravity max-width)
                 let avail = ui.available_width();
                 let col_w = avail.min(840.0);
                 let side_pad = ((avail - col_w) * 0.5).max(0.0);
 
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
+                egui::Frame::none()
+                    .inner_margin(egui::Margin {
+                        left: side_pad,
+                        right: side_pad,
+                        top: 0.0,
+                        bottom: 0.0,
+                    })
+                    .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
                         // Queued prompts bar
                         if let Some(cid) = self.state.active_conv_id.clone() {
@@ -1473,70 +1497,30 @@ impl eframe::App for RustGravityNativeApp {
                             }
                         }
 
-                        // Slash command / @file mention inline helper bar
-                        let draft_trim = self.state.draft_text.trim_start();
-                        if draft_trim.starts_with('/') && !draft_trim.contains(' ') {
-                            let matches: Vec<_> = SLASH_COMMANDS
-                                .iter()
-                                .filter(|(cmd, _)| cmd.starts_with(draft_trim))
-                                .collect();
-                            if !matches.is_empty() {
-                                card_frame(p).show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (cmd, desc) in matches {
-                                            if ui
-                                                .button(format!("{cmd} — {desc}"))
-                                                .clicked()
-                                            {
-                                                self.state.draft_text = (*cmd).to_string();
-                                                trigger_send_or_stop = true;
-                                            }
-                                        }
-                                    });
-                                });
-                                ui.add_space(4.0);
-                            }
-                        } else if let Some(at_pos) = self.state.draft_text.rfind('@') {
-                            let tail = &self.state.draft_text[at_pos + 1..];
-                            if !tail.contains(' ') && !self.state.workspace_files.is_empty() {
-                                let needle = tail.to_ascii_lowercase();
-                                let picks: Vec<String> = self
-                                    .state
-                                    .workspace_files
-                                    .iter()
-                                    .filter(|f| {
-                                        needle.is_empty()
-                                            || f.to_ascii_lowercase().contains(&needle)
-                                    })
-                                    .take(6)
-                                    .cloned()
-                                    .collect();
-                                if !picks.is_empty() {
-                                    card_frame(p).show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for file in picks {
-                                                if ui
-                                                    .small_button(format!("@{file}"))
-                                                    .clicked()
-                                                {
-                                                    self.state.draft_text.truncate(at_pos);
-                                                    self.state.draft_text.push('@');
-                                                    self.state.draft_text.push_str(&file);
-                                                    self.state.draft_text.push(' ');
-                                                    self.focus_composer_next = true;
-                                                }
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(4.0);
+                        // Elevated pill composer box (fixed ID so focus/cursor NEVER drops!)
+                        let pill_resp = composer_pill_frame(p).show(ui, |ui| {
+                            // Compact Markdown text formatting toolbar
+                            ui.horizontal(|ui| {
+                                let fmt_actions: &[(&str, &str, &str)] = &[
+                                    ("B", "Bold", "**bold**"),
+                                    ("I", "Italic", "*italic*"),
+                                    ("</>", "Inline code", "`code`"),
+                                    ("```", "Code block", "\n```\n\n```\n"),
+                                    (">", "Blockquote", "\n> "),
+                                    ("•", "Bullet list", "\n- "),
+                                ];
+                                for (label, tip, snippet) in fmt_actions {
+                                    if ui.small_button(*label).on_hover_text(*tip).clicked() {
+                                        self.state.draft_text.push_str(snippet);
+                                        self.focus_composer_next = true;
+                                    }
                                 }
-                            }
-                        }
+                            });
+                            ui.add_space(4.0);
 
-                        // Elevated pill composer box
-                        composer_pill_frame(p).show(ui, |ui| {
                             let resp = ui.add(
                                 egui::TextEdit::multiline(&mut self.state.draft_text)
+                                    .id(egui::Id::new("rg_composer_input"))
                                     .hint_text(
                                         "Ask anything...  (/ for commands, @ for files, Enter to send)",
                                     )
@@ -1566,31 +1550,18 @@ impl eframe::App for RustGravityNativeApp {
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                let selected_model_label = self
-                                    .state
-                                    .models
-                                    .iter()
-                                    .find(|m| m.id == cur_model)
-                                    .map(|m| m.display_name.as_str())
-                                    .unwrap_or(&cur_model);
-
-                                egui::ComboBox::from_id_salt("composer_model_combo")
-                                    .selected_text(selected_model_label)
-                                    .width(215.0)
-                                    .show_ui(ui, |ui| {
-                                        for m in &self.state.models {
-                                            if ui
-                                                .selectable_label(m.id == cur_model, &m.display_name)
-                                                .clicked()
-                                            {
-                                                let eff = m
-                                                    .effort
-                                                    .clone()
-                                                    .unwrap_or_else(|| cur_effort.clone());
-                                                next_config = Some((m.id.clone(), eff, cur_mode));
-                                            }
-                                        }
-                                    });
+                                // Cascading Model Family -> Hover Effort submenu (matching RustGravity)
+                                if let Some((picked_model, picked_effort)) =
+                                    render_cascading_model_picker(
+                                        ui,
+                                        p,
+                                        &self.state.models,
+                                        &cur_model,
+                                        &cur_effort,
+                                    )
+                                {
+                                    next_config = Some((picked_model, picked_effort, cur_mode));
+                                }
 
                                 egui::ComboBox::from_id_salt("composer_mode_combo")
                                     .selected_text(format!("{:?}", cur_mode))
@@ -1650,9 +1621,83 @@ impl eframe::App for RustGravityNativeApp {
                                 );
                             });
                         });
+                        composer_pill_rect = Some(pill_resp.response.rect);
                     });
-                });
             });
+
+        // Floating Slash (/) and File Mention (@) Popover (rendered in separate Area so TextEdit NEVER loses focus!)
+        if let Some(pill_rect) = composer_pill_rect {
+            let draft_trim = self.state.draft_text.trim_start().to_string();
+            if draft_trim.starts_with('/') && !draft_trim.contains(' ') {
+                let matches: Vec<_> = SLASH_COMMANDS
+                    .iter()
+                    .filter(|(cmd, _)| cmd.starts_with(draft_trim.as_str()))
+                    .collect();
+                if !matches.is_empty() {
+                    egui::Area::new(egui::Id::new("rg_composer_popover"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(pill_rect.left(), (pill_rect.top() - 8.0).max(40.0)))
+                        .pivot(egui::Align2::LEFT_BOTTOM)
+                        .show(ctx, |ui| {
+                            card_frame(p).show(ui, |ui| {
+                                ui.set_max_width(pill_rect.width());
+                                ui.vertical(|ui| {
+                                    for (cmd, desc) in matches {
+                                        if ui
+                                            .button(format!("{cmd}  —  {desc}"))
+                                            .clicked()
+                                        {
+                                            self.state.draft_text = (*cmd).to_string();
+                                            trigger_send_or_stop = true;
+                                            self.focus_composer_next = true;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+            } else if let Some(at_pos) = self.state.draft_text.rfind('@') {
+                let tail = self.state.draft_text[at_pos + 1..].to_string();
+                if !tail.contains(' ') && !self.state.workspace_files.is_empty() {
+                    let needle = tail.to_ascii_lowercase();
+                    let picks: Vec<String> = self
+                        .state
+                        .workspace_files
+                        .iter()
+                        .filter(|f| {
+                            needle.is_empty() || f.to_ascii_lowercase().contains(&needle)
+                        })
+                        .take(8)
+                        .cloned()
+                        .collect();
+                    if !picks.is_empty() {
+                        egui::Area::new(egui::Id::new("rg_composer_popover"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(egui::pos2(
+                                pill_rect.left(),
+                                (pill_rect.top() - 8.0).max(40.0),
+                            ))
+                            .pivot(egui::Align2::LEFT_BOTTOM)
+                            .show(ctx, |ui| {
+                                card_frame(p).show(ui, |ui| {
+                                    ui.set_max_width(pill_rect.width());
+                                    ui.vertical(|ui| {
+                                        for file in picks {
+                                            if ui.small_button(format!("@{file}")).clicked() {
+                                                self.state.draft_text.truncate(at_pos);
+                                                self.state.draft_text.push('@');
+                                                self.state.draft_text.push_str(&file);
+                                                self.state.draft_text.push(' ');
+                                                self.focus_composer_next = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                }
+            }
+        }
 
         if let Some((cid, idx)) = remove_queued_idx {
             if let Some(q) = self.state.queued_prompts_by_conv.get_mut(&cid) {
@@ -1734,10 +1779,17 @@ impl eframe::App for RustGravityNativeApp {
                         let col_w = avail.min(840.0);
                         let side_pad = ((avail - col_w) * 0.5).max(0.0);
 
-                        ui.horizontal(|ui| {
-                            ui.add_space(side_pad);
-                            ui.vertical(|ui| {
+                        // Frame margin centering keeps vertical TextWrapMode::Wrap intact (never clips behind sidebar!)
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin {
+                                left: side_pad,
+                                right: side_pad,
+                                top: 0.0,
+                                bottom: 0.0,
+                            })
+                            .show(ui, |ui| {
                                 ui.set_width(col_w);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
                                 let Some(cid) = self.state.active_conv_id.clone() else {
                                     ui.add_space(64.0);
@@ -1787,12 +1839,15 @@ impl eframe::App for RustGravityNativeApp {
 
                                     for (idx, turn) in turns.iter().enumerate() {
                                         ui.add_space(8.0);
-                                        // User message bubble
+                                        // User message bubble with explicit word wrap
                                         user_bubble_frame(p).show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.label(
-                                                RichText::new(&turn.user_text)
-                                                    .color(p.text_primary),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&turn.user_text)
+                                                        .color(p.text_primary),
+                                                )
+                                                .wrap(),
                                             );
                                         });
                                         ui.add_space(8.0);
@@ -1820,9 +1875,12 @@ impl eframe::App for RustGravityNativeApp {
                                                                 || verbose,
                                                         )
                                                         .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(&step.text)
-                                                                    .color(p.text_muted),
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&step.text)
+                                                                        .color(p.text_muted),
+                                                                )
+                                                                .wrap(),
                                                             );
                                                         });
                                                     });
@@ -1863,25 +1921,34 @@ impl eframe::App for RustGravityNativeApp {
                                                                 if let Some(params) =
                                                                     &step.tool_params_json
                                                                 {
-                                                                    ui.label(
-                                                                        RichText::new(params)
-                                                                            .monospace()
-                                                                            .size(11.5),
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(params)
+                                                                                .monospace()
+                                                                                .size(11.5),
+                                                                        )
+                                                                        .wrap(),
                                                                     );
                                                                 }
                                                                 if let Some(o) = &step.tool_output {
                                                                     ui.separator();
-                                                                    ui.label(
-                                                                        RichText::new(o)
-                                                                            .monospace()
-                                                                            .size(11.5),
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(o)
+                                                                                .monospace()
+                                                                                .size(11.5),
+                                                                        )
+                                                                        .wrap(),
                                                                     );
                                                                 }
                                                                 if let Some(e) = &step.error_message
                                                                 {
-                                                                    ui.label(
-                                                                        RichText::new(e)
-                                                                            .color(p.accent_red),
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(e)
+                                                                                .color(p.accent_red),
+                                                                        )
+                                                                        .wrap(),
                                                                     );
                                                                 }
                                                             });
@@ -1992,14 +2059,16 @@ impl eframe::App for RustGravityNativeApp {
                                 if let Some(err) = self.state.last_error_by_conv.get(&cid) {
                                     ui.add_space(6.0);
                                     card_frame(p).show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("Session Error: {err}"))
-                                                .color(p.accent_red),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("Session Error: {err}"))
+                                                    .color(p.accent_red),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                                 }
                             });
-                        });
                     });
             });
 
@@ -2044,40 +2113,62 @@ fn render_conv_row(
     delete_conv: &mut Option<String>,
 ) {
     let is_active = active_id == Some(conv.local_id.as_str());
-    ui.horizontal(|ui| {
-        let age = format_relative_age(conv.updated_at_ms);
-        let label_text = if age.is_empty() {
-            conv.title.clone()
-        } else {
-            format!("{}  {}", conv.title, age)
-        };
-        let rich = if is_active {
-            RichText::new(label_text).strong().color(p.text_primary)
-        } else {
-            RichText::new(label_text).color(p.text_secondary)
-        };
-        let resp = ui.selectable_label(is_active, rich);
-        if resp.clicked() {
-            *selected_conv = Some(conv.local_id.clone());
-        }
-        resp.context_menu(|ui| {
-            if ui
-                .button(if conv.pinned { "Unpin" } else { "Pin" })
-                .clicked()
-            {
-                *toggle_pin_conv = Some(conv.local_id.clone());
-                ui.close_menu();
-            }
-            if ui.button("Rename").clicked() {
-                *start_rename_conv = Some((conv.local_id.clone(), conv.title.clone()));
-                ui.close_menu();
-            }
-            if ui.button("Delete").clicked() {
-                *delete_conv = Some(conv.local_id.clone());
-                ui.close_menu();
-            }
+    let bg = if is_active {
+        p.accent_blue_subtle
+    } else {
+        Color32::TRANSPARENT
+    };
+    let frame_resp = egui::Frame::none()
+        .fill(bg)
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let age = format_relative_age(conv.updated_at_ms);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !age.is_empty() {
+                        ui.label(RichText::new(age).small().color(p.text_muted));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let rich = if is_active {
+                            RichText::new(&conv.title).strong().color(p.text_primary)
+                        } else {
+                            RichText::new(&conv.title).color(p.text_secondary)
+                        };
+                        let resp = ui.add(
+                            egui::Label::new(rich)
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        if resp.clicked() {
+                            *selected_conv = Some(conv.local_id.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui
+                                .button(if conv.pinned { "Unpin" } else { "Pin" })
+                                .clicked()
+                            {
+                                *toggle_pin_conv = Some(conv.local_id.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Rename").clicked() {
+                                *start_rename_conv =
+                                    Some((conv.local_id.clone(), conv.title.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Delete").clicked() {
+                                *delete_conv = Some(conv.local_id.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                });
+            });
         });
-    });
+    if frame_resp.response.interact(egui::Sense::click()).clicked() {
+        *selected_conv = Some(conv.local_id.clone());
+    }
 }
 
 fn main() -> eframe::Result<()> {

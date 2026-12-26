@@ -1,6 +1,77 @@
-use egui::{Color32, FontFamily, FontId, Margin, Rect, Rounding, Stroke, TextStyle, Ui, Vec2, Visuals};
+use egui::{
+    Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect, Rounding, Stroke,
+    TextStyle, TextWrapMode, Ui, Vec2, Visuals,
+};
 use qrcode::{Color as QrColor, QrCode};
 use rustgravity_core::models::AppSettings;
+use std::sync::Arc;
+
+pub struct ThemePresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub mode: &'static str,
+    pub bg: &'static str,
+    pub fg: &'static str,
+    pub accent: &'static str,
+}
+
+pub const THEME_PRESETS: &[ThemePresetSpec] = &[
+    ThemePresetSpec {
+        id: "default-dark",
+        label: "Default Dark",
+        mode: "dark",
+        bg: "#050608",
+        fg: "#e8eaed",
+        accent: "#3b82f6",
+    },
+    ThemePresetSpec {
+        id: "midnight",
+        label: "Midnight Indigo",
+        mode: "dark",
+        bg: "#060913",
+        fg: "#eef2ff",
+        accent: "#6366f1",
+    },
+    ThemePresetSpec {
+        id: "oled",
+        label: "OLED Pure Black",
+        mode: "dark",
+        bg: "#000000",
+        fg: "#f5f5f7",
+        accent: "#3b82f6",
+    },
+    ThemePresetSpec {
+        id: "slate",
+        label: "Nordic Slate",
+        mode: "dark",
+        bg: "#0f1218",
+        fg: "#e2e8f0",
+        accent: "#38bdf8",
+    },
+    ThemePresetSpec {
+        id: "light",
+        label: "Soft Daylight",
+        mode: "light",
+        bg: "#f7f8fa",
+        fg: "#111827",
+        accent: "#2563eb",
+    },
+];
+
+pub fn parse_hex_color(raw: &str) -> Option<Color32> {
+    let s = raw.trim().strip_prefix('#')?;
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+pub fn color_to_hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -27,103 +98,189 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn from_preset(preset: &str) -> Self {
-        match preset {
-            "light-clean" | "light" => Self {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        let preset = THEME_PRESETS
+            .iter()
+            .find(|p| p.id == settings.theme_preset)
+            .unwrap_or(&THEME_PRESETS[0]);
+
+        let is_light = settings.theme_mode == "light" || preset.mode == "light";
+        let strong = settings.contrast == "strong";
+
+        let bg = parse_hex_color(&settings.custom_bg)
+            .or_else(|| parse_hex_color(preset.bg))
+            .unwrap_or(Color32::from_rgb(5, 6, 8));
+        let fg = parse_hex_color(&settings.custom_fg)
+            .or_else(|| parse_hex_color(preset.fg))
+            .unwrap_or(Color32::from_rgb(232, 234, 237));
+        let accent = parse_hex_color(&settings.custom_accent)
+            .or_else(|| parse_hex_color(preset.accent))
+            .unwrap_or(Color32::from_rgb(59, 130, 246));
+        let accent_subtle = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36);
+
+        if is_light {
+            let light_bg = if bg == Color32::from_rgb(5, 6, 8) || bg == Color32::BLACK {
+                Color32::from_rgb(247, 248, 250)
+            } else {
+                bg
+            };
+            let light_fg = if fg == Color32::from_rgb(232, 234, 237) {
+                Color32::from_rgb(17, 24, 39)
+            } else {
+                fg
+            };
+            Self {
                 is_dark: false,
-                bg_topbar: Color32::from_rgb(245, 246, 248),
-                bg_sidebar: Color32::from_rgb(248, 249, 251),
-                bg_canvas: Color32::from_rgb(255, 255, 255),
-                bg_elevated: Color32::from_rgb(243, 244, 246),
-                bg_pill: Color32::from_rgb(235, 238, 243),
-                bg_pill_hover: Color32::from_rgb(225, 229, 236),
-                bg_user_bubble: Color32::from_rgb(239, 246, 255),
-                bg_code: Color32::from_rgb(244, 246, 250),
-                border_subtle: Color32::from_rgb(229, 231, 235),
-                border_card: Color32::from_rgb(218, 222, 230),
-                border_composer: Color32::from_rgb(203, 213, 225),
-                text_primary: Color32::from_rgb(17, 24, 39),
-                text_secondary: Color32::from_rgb(55, 65, 81),
-                text_muted: Color32::from_rgb(107, 114, 128),
-                accent_blue: Color32::from_rgb(37, 99, 235),
-                accent_blue_subtle: Color32::from_rgba_unmultiplied(37, 99, 235, 28),
+                bg_topbar: Color32::WHITE,
+                bg_sidebar: Color32::from_rgb(239, 241, 245),
+                bg_canvas: light_bg,
+                bg_elevated: Color32::WHITE,
+                bg_pill: Color32::from_rgb(229, 232, 239),
+                bg_pill_hover: Color32::from_rgb(215, 220, 230),
+                bg_user_bubble: Color32::from_rgb(235, 243, 255),
+                bg_code: Color32::from_rgb(241, 243, 248),
+                border_subtle: if strong {
+                    Color32::from_rgb(203, 213, 225)
+                } else {
+                    Color32::from_rgb(226, 232, 240)
+                },
+                border_card: if strong {
+                    Color32::from_rgb(148, 163, 184)
+                } else {
+                    Color32::from_rgb(203, 213, 225)
+                },
+                border_composer: if strong {
+                    Color32::from_rgb(100, 116, 139)
+                } else {
+                    Color32::from_rgb(203, 213, 225)
+                },
+                text_primary: light_fg,
+                text_secondary: if strong {
+                    Color32::from_rgb(31, 41, 55)
+                } else {
+                    Color32::from_rgb(55, 65, 81)
+                },
+                text_muted: if strong {
+                    Color32::from_rgb(75, 85, 99)
+                } else {
+                    Color32::from_rgb(107, 114, 128)
+                },
+                accent_blue: accent,
+                accent_blue_subtle: accent_subtle,
                 accent_green: Color32::from_rgb(22, 163, 74),
                 accent_amber: Color32::from_rgb(217, 119, 6),
                 accent_red: Color32::from_rgb(220, 38, 38),
-            },
-            "midnight" => Self {
-                is_dark: true,
-                bg_topbar: Color32::from_rgb(8, 10, 18),
-                bg_sidebar: Color32::from_rgb(10, 13, 24),
-                bg_canvas: Color32::from_rgb(4, 6, 12),
-                bg_elevated: Color32::from_rgb(15, 19, 34),
-                bg_pill: Color32::from_rgb(22, 28, 48),
-                bg_pill_hover: Color32::from_rgb(30, 38, 64),
-                bg_user_bubble: Color32::from_rgb(20, 29, 54),
-                bg_code: Color32::from_rgb(11, 15, 26),
-                border_subtle: Color32::from_rgb(24, 31, 52),
-                border_card: Color32::from_rgb(31, 40, 66),
-                border_composer: Color32::from_rgb(42, 54, 86),
-                text_primary: Color32::from_rgb(236, 240, 248),
-                text_secondary: Color32::from_rgb(192, 200, 218),
-                text_muted: Color32::from_rgb(122, 134, 160),
-                accent_blue: Color32::from_rgb(96, 165, 250),
-                accent_blue_subtle: Color32::from_rgba_unmultiplied(96, 165, 250, 34),
-                accent_green: Color32::from_rgb(34, 197, 94),
-                accent_amber: Color32::from_rgb(245, 158, 11),
-                accent_red: Color32::from_rgb(239, 68, 68),
-            },
-            "slate" => Self {
-                is_dark: true,
-                bg_topbar: Color32::from_rgb(15, 23, 42),
-                bg_sidebar: Color32::from_rgb(17, 25, 44),
-                bg_canvas: Color32::from_rgb(11, 17, 32),
-                bg_elevated: Color32::from_rgb(24, 34, 56),
-                bg_pill: Color32::from_rgb(30, 41, 59),
-                bg_pill_hover: Color32::from_rgb(43, 56, 78),
-                bg_user_bubble: Color32::from_rgb(28, 42, 68),
-                bg_code: Color32::from_rgb(15, 23, 40),
-                border_subtle: Color32::from_rgb(30, 41, 59),
-                border_card: Color32::from_rgb(45, 58, 79),
-                border_composer: Color32::from_rgb(56, 72, 98),
-                text_primary: Color32::from_rgb(241, 245, 249),
-                text_secondary: Color32::from_rgb(203, 213, 225),
-                text_muted: Color32::from_rgb(148, 163, 184),
-                accent_blue: Color32::from_rgb(56, 189, 248),
-                accent_blue_subtle: Color32::from_rgba_unmultiplied(56, 189, 248, 34),
-                accent_green: Color32::from_rgb(34, 197, 94),
-                accent_amber: Color32::from_rgb(251, 191, 36),
-                accent_red: Color32::from_rgb(248, 113, 113),
-            },
-            // Exact Antigravity / RustGravity default-dark tokens from src/styles/tokens.css
-            _ => Self {
+            }
+        } else {
+            Self {
                 is_dark: true,
                 bg_topbar: Color32::from_rgb(11, 12, 15),
                 bg_sidebar: Color32::from_rgb(13, 14, 18),
-                bg_canvas: Color32::from_rgb(5, 6, 8),
+                bg_canvas: bg,
                 bg_elevated: Color32::from_rgb(17, 19, 24),
                 bg_pill: Color32::from_rgb(26, 29, 36),
                 bg_pill_hover: Color32::from_rgb(34, 38, 48),
                 bg_user_bubble: Color32::from_rgb(21, 27, 40),
                 bg_code: Color32::from_rgb(15, 17, 22),
-                border_subtle: Color32::from_rgb(26, 28, 35),
-                border_card: Color32::from_rgb(30, 34, 42),
-                border_composer: Color32::from_rgb(38, 41, 50),
-                text_primary: Color32::from_rgb(232, 234, 237),
-                text_secondary: Color32::from_rgb(196, 199, 204),
-                text_muted: Color32::from_rgb(124, 130, 141),
-                accent_blue: Color32::from_rgb(59, 130, 246),
-                accent_blue_subtle: Color32::from_rgba_unmultiplied(59, 130, 246, 36),
+                border_subtle: if strong {
+                    Color32::from_rgb(44, 49, 62)
+                } else {
+                    Color32::from_rgb(26, 28, 35)
+                },
+                border_card: if strong {
+                    Color32::from_rgb(60, 68, 84)
+                } else {
+                    Color32::from_rgb(30, 34, 42)
+                },
+                border_composer: if strong {
+                    Color32::from_rgb(78, 88, 108)
+                } else {
+                    Color32::from_rgb(38, 41, 50)
+                },
+                text_primary: fg,
+                text_secondary: if strong {
+                    Color32::from_rgb(224, 228, 236)
+                } else {
+                    Color32::from_rgb(196, 199, 204)
+                },
+                text_muted: if strong {
+                    Color32::from_rgb(160, 168, 182)
+                } else {
+                    Color32::from_rgb(124, 130, 141)
+                },
+                accent_blue: accent,
+                accent_blue_subtle: accent_subtle,
                 accent_green: Color32::from_rgb(34, 197, 94),
                 accent_amber: Color32::from_rgb(245, 158, 11),
                 accent_red: Color32::from_rgb(239, 68, 68),
-            },
+            }
         }
     }
 }
 
+/// Loads crisp native OS TrueType fonts (Segoe UI / Inter / Consolas / DejaVu) so text looks sharp
+/// instead of egui's thin default Ubuntu-Light fallback.
+pub fn install_system_fonts(ctx: &egui::Context, font_family: &str) {
+    let mut fonts = FontDefinitions::default();
+
+    let prop_candidates: &[&str] = match font_family {
+        "jetbrains-mono" => &[
+            r"C:\Windows\Fonts\CascadiaMono.ttf",
+            r"C:\Windows\Fonts\consola.ttf",
+            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ],
+        "google-sans" => &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+        _ => &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\calibri.ttf",
+            "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ],
+    };
+
+    let mono_candidates: &[&str] = &[
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ];
+
+    if let Some(bytes) = prop_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts
+            .font_data
+            .insert("rg_ui_sans".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "rg_ui_sans".to_owned());
+    }
+
+    if let Some(bytes) = mono_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts
+            .font_data
+            .insert("rg_ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "rg_ui_mono".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> Palette {
-    let palette = Palette::from_preset(&settings.theme_preset);
+    let palette = Palette::from_settings(settings);
     let mut visuals = if palette.is_dark {
         Visuals::dark()
     } else {
@@ -178,10 +335,11 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> Palette {
     let base_size = (settings.font_size.clamp(12, 18)) as f32;
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
+    style.wrap_mode = Some(TextWrapMode::Wrap);
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.window_margin = Margin::same(14.0);
-    style.spacing.indent = 14.0;
+    style.spacing.indent = 12.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
 
@@ -238,7 +396,10 @@ pub fn status_pill(ui: &mut Ui, text: &str, color: Color32) {
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30);
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90)))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90),
+        ))
         .rounding(Rounding::same(99.0))
         .inner_margin(Margin::symmetric(7.0, 2.0))
         .show(ui, |ui| {
@@ -286,7 +447,6 @@ pub fn play_native_chime(enabled: bool) {
         extern "system" {
             fn MessageBeep(u_type: u32) -> i32;
         }
-        // MB_ICONASTERISK = 0x00000040
         unsafe {
             MessageBeep(0x0000_0040);
         }

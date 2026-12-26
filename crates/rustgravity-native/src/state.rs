@@ -142,7 +142,7 @@ impl NativeAppState {
         agy_health: AgyHealth,
         cached_usage: Option<QuotaSnapshot>,
     ) -> Self {
-        let palette = Palette::from_preset(&settings.theme_preset);
+        let palette = Palette::from_settings(&settings);
         let agy_path_draft = settings.agy_path.clone().unwrap_or_default();
         let mut state = Self {
             settings,

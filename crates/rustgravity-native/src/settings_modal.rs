@@ -1,10 +1,13 @@
 use crate::state::{format_compact_tokens, NativeAppState, SettingsTab};
-use crate::theme::{card_frame, draw_qr_code, play_native_chime, status_pill};
+use crate::theme::{
+    card_frame, color_to_hex, draw_qr_code, parse_hex_color, play_native_chime, status_pill,
+    THEME_PRESETS,
+};
 use egui::{ProgressBar, RichText, ScrollArea, Ui};
 use rustgravity_core::models::{ExecutionMode, QueueMode, SendKey};
 
 pub enum SettingsAction {
-    SaveSettings,
+    SaveSettings { reload_fonts: bool },
     RefreshUsageAndAnalytics,
     RefreshCustomizations(bool),
     TogglePlugin {
@@ -40,8 +43,8 @@ pub fn render_settings_modal(
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([760.0, 540.0])
-        .min_size([600.0, 420.0])
+        .default_size([780.0, 560.0])
+        .min_size([620.0, 440.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(
             egui::Frame::window(&ctx.style())
@@ -49,68 +52,92 @@ pub fn render_settings_modal(
                 .stroke(egui::Stroke::new(1.0, palette.border_composer)),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // Left navigation rail
+            let total_height = ui.available_height().max(420.0);
+            let nav_width = 170.0;
+            let body_width = (ui.available_width() - nav_width - 20.0).max(320.0);
+
+            ui.horizontal_top(|ui| {
+                // Left vertical navigation rail (explicitly vertical so tabs never stack on top of each other!)
                 egui::Frame::none()
                     .fill(palette.bg_sidebar)
+                    .stroke(egui::Stroke::new(1.0, palette.border_subtle))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::same(8.0))
                     .show(ui, |ui| {
-                        ui.set_width(156.0);
-                        ui.set_min_height(460.0);
-                        let tabs = [
-                            (SettingsTab::General, "General"),
-                            (SettingsTab::Appearance, "Appearance"),
-                            (SettingsTab::Models, "Models & Usage"),
-                            (SettingsTab::Customizations, "Customizations"),
-                            (SettingsTab::Account, "Account & Remote"),
-                            (SettingsTab::Storage, "Storage"),
-                            (SettingsTab::Shortcuts, "Shortcuts"),
-                            (SettingsTab::About, "About"),
-                        ];
-                        for (tab, label) in tabs {
-                            let selected = state.settings_tab == tab;
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 28.0],
-                                    egui::SelectableLabel::new(selected, label),
-                                )
-                                .clicked()
-                            {
-                                state.settings_tab = tab;
-                                if tab == SettingsTab::Models && state.token_analytics.is_none() {
-                                    action = Some(SettingsAction::RefreshUsageAndAnalytics);
-                                } else if tab == SettingsTab::Customizations
-                                    && state.customizations.is_none()
-                                {
-                                    action = Some(SettingsAction::RefreshCustomizations(false));
+                        ui.set_width(nav_width);
+                        ui.set_min_height(total_height - 16.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(nav_width - 16.0);
+                            let tabs = [
+                                (SettingsTab::General, "General"),
+                                (SettingsTab::Appearance, "Appearance"),
+                                (SettingsTab::Models, "Models & Usage"),
+                                (SettingsTab::Customizations, "Customizations"),
+                                (SettingsTab::Account, "Account & Remote"),
+                                (SettingsTab::Storage, "Storage"),
+                                (SettingsTab::Shortcuts, "Shortcuts"),
+                                (SettingsTab::About, "About"),
+                            ];
+                            for (tab, label) in tabs {
+                                let selected = state.settings_tab == tab;
+                                let btn = egui::SelectableLabel::new(
+                                    selected,
+                                    RichText::new(label).color(if selected {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.text_primary
+                                    }),
+                                );
+                                if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                                    state.settings_tab = tab;
+                                    if tab == SettingsTab::Models && state.token_analytics.is_none()
+                                    {
+                                        action = Some(SettingsAction::RefreshUsageAndAnalytics);
+                                    } else if tab == SettingsTab::Customizations
+                                        && state.customizations.is_none()
+                                    {
+                                        action =
+                                            Some(SettingsAction::RefreshCustomizations(false));
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
 
                 ui.add_space(10.0);
 
-                // Right scrollable body
-                ScrollArea::vertical()
-                    .id_salt("rg_settings_body_scroll")
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        match state.settings_tab {
-                            SettingsTab::General => render_general_tab(ui, state, &mut action),
-                            SettingsTab::Appearance => {
-                                render_appearance_tab(ui, state, &mut action)
+                // Right vertical scrollable body pane
+                ui.vertical(|ui| {
+                    ui.set_width(body_width);
+                    ui.set_min_height(total_height - 8.0);
+                    ScrollArea::vertical()
+                        .id_salt("rg_settings_body_scroll")
+                        .max_height(total_height - 8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(body_width - 12.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            match state.settings_tab {
+                                SettingsTab::General => {
+                                    render_general_tab(ui, state, &mut action)
+                                }
+                                SettingsTab::Appearance => {
+                                    render_appearance_tab(ui, state, &mut action)
+                                }
+                                SettingsTab::Models => render_models_tab(ui, state, &mut action),
+                                SettingsTab::Customizations => {
+                                    render_customizations_tab(ui, state, &mut action)
+                                }
+                                SettingsTab::Account => {
+                                    render_account_tab(ui, state, &mut action)
+                                }
+                                SettingsTab::Storage => {
+                                    render_storage_tab(ui, state, &mut action)
+                                }
+                                SettingsTab::Shortcuts => render_shortcuts_tab(ui, state),
+                                SettingsTab::About => render_about_tab(ui, state),
                             }
-                            SettingsTab::Models => render_models_tab(ui, state, &mut action),
-                            SettingsTab::Customizations => {
-                                render_customizations_tab(ui, state, &mut action)
-                            }
-                            SettingsTab::Account => render_account_tab(ui, state, &mut action),
-                            SettingsTab::Storage => render_storage_tab(ui, state, &mut action),
-                            SettingsTab::Shortcuts => render_shortcuts_tab(ui, state),
-                            SettingsTab::About => render_about_tab(ui, state),
-                        }
-                    });
+                        });
+                });
             });
         });
 
@@ -152,7 +179,10 @@ fn render_general_tab(
                         ExecutionMode::Turbo,
                     ] {
                         if ui
-                            .selectable_label(state.settings.default_mode == mode, format!("{:?}", mode))
+                            .selectable_label(
+                                state.settings.default_mode == mode,
+                                format!("{:?}", mode),
+                            )
                             .clicked()
                         {
                             state.settings.default_mode = mode;
@@ -242,7 +272,9 @@ fn render_general_tab(
     });
 
     if changed {
-        *action = Some(SettingsAction::SaveSettings);
+        *action = Some(SettingsAction::SaveSettings {
+            reload_fonts: false,
+        });
     }
 }
 
@@ -252,40 +284,62 @@ fn render_appearance_tab(
     action: &mut Option<SettingsAction>,
 ) {
     let p = state.palette;
-    ui.heading("Appearance & Audio");
+    ui.heading("Appearance & Text Customization");
     ui.label(
-        RichText::new("Customize native theme preset, font scaling, and OS completion chime.")
+        RichText::new("Customize theme presets, font family, font size, contrast, custom colors, and chime.")
             .color(p.text_muted),
     );
     ui.add_space(8.0);
 
     let mut changed = false;
+    let mut reload_fonts = false;
+
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label("Theme Preset:");
-            for (id, label) in [
-                ("default-dark", "Antigravity Dark"),
-                ("midnight", "Midnight"),
-                ("slate", "Slate"),
-                ("light-clean", "Light Clean"),
-            ] {
+        ui.label(RichText::new("Theme Preset").strong());
+        ui.horizontal_wrapped(|ui| {
+            for preset in THEME_PRESETS {
                 if ui
-                    .selectable_label(state.settings.theme_preset == id, label)
+                    .selectable_label(state.settings.theme_preset == preset.id, preset.label)
                     .clicked()
                 {
-                    state.settings.theme_preset = id.to_string();
-                    state.settings.theme_mode = if id == "light-clean" {
-                        "light".to_string()
-                    } else {
-                        "dark".to_string()
-                    };
+                    state.settings.theme_preset = preset.id.to_string();
+                    state.settings.theme_mode = preset.mode.to_string();
+                    state.settings.custom_bg = preset.bg.to_string();
+                    state.settings.custom_fg = preset.fg.to_string();
+                    state.settings.custom_accent = preset.accent.to_string();
                     changed = true;
                 }
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Font Family:");
+            egui::ComboBox::from_id_salt("settings_font_family")
+                .selected_text(match state.settings.font_family.as_str() {
+                    "google-sans" => "Clean Sans (Segoe / Noto)",
+                    "jetbrains-mono" => "Monospace (Cascadia / Consolas)",
+                    _ => "System UI (Segoe UI / Inter)",
+                })
+                .show_ui(ui, |ui| {
+                    for (val, label) in [
+                        ("inter", "System UI (Segoe UI / Inter)"),
+                        ("google-sans", "Clean Sans (Segoe / Noto)"),
+                        ("jetbrains-mono", "Monospace (Cascadia / Consolas)"),
+                    ] {
+                        if ui
+                            .selectable_label(state.settings.font_family == val, label)
+                            .clicked()
+                        {
+                            state.settings.font_family = val.to_string();
+                            changed = true;
+                            reload_fonts = true;
+                        }
+                    }
+                });
+        });
+
         ui.horizontal(|ui| {
             ui.label("Font Size:");
             let mut fs = state.settings.font_size as i32;
@@ -294,6 +348,49 @@ fn render_appearance_tab(
                 .changed()
             {
                 state.settings.font_size = fs as u8;
+                changed = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Contrast:");
+            if ui
+                .selectable_label(state.settings.contrast != "strong", "Default")
+                .clicked()
+            {
+                state.settings.contrast = "default".to_string();
+                changed = true;
+            }
+            if ui
+                .selectable_label(state.settings.contrast == "strong", "Strong")
+                .clicked()
+            {
+                state.settings.contrast = "strong".to_string();
+                changed = true;
+            }
+        });
+
+        ui.separator();
+        ui.label(RichText::new("Custom Colors").strong());
+        ui.horizontal(|ui| {
+            let mut bg = parse_hex_color(&state.settings.custom_bg).unwrap_or(p.bg_canvas);
+            ui.label("Background:");
+            if ui.color_edit_button_srgba(&mut bg).changed() {
+                state.settings.custom_bg = color_to_hex(bg);
+                changed = true;
+            }
+
+            let mut fg = parse_hex_color(&state.settings.custom_fg).unwrap_or(p.text_primary);
+            ui.label("Text:");
+            if ui.color_edit_button_srgba(&mut fg).changed() {
+                state.settings.custom_fg = color_to_hex(fg);
+                changed = true;
+            }
+
+            let mut acc = parse_hex_color(&state.settings.custom_accent).unwrap_or(p.accent_blue);
+            ui.label("Accent:");
+            if ui.color_edit_button_srgba(&mut acc).changed() {
+                state.settings.custom_accent = color_to_hex(acc);
                 changed = true;
             }
         });
@@ -316,7 +413,7 @@ fn render_appearance_tab(
     });
 
     if changed {
-        *action = Some(SettingsAction::SaveSettings);
+        *action = Some(SettingsAction::SaveSettings { reload_fonts });
     }
 }
 
@@ -339,7 +436,6 @@ fn render_models_tab(
     });
     ui.add_space(6.0);
 
-    // Server Quota Bars
     if let Some(usage) = &state.usage_snapshot {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -351,10 +447,10 @@ fn render_models_tab(
                     let frac = b.remaining_fraction.clamp(0.0, 1.0) as f32;
                     let pct = (frac * 100.0).round() as u32;
                     ui.horizontal(|ui| {
-                        ui.label(format!("{}", b.name));
+                        ui.label(&b.name);
                         ui.add(
                             ProgressBar::new(frac)
-                                .desired_width(180.0)
+                                .desired_width(170.0)
                                 .text(format!("{pct}% remaining")),
                         );
                     });
@@ -364,7 +460,6 @@ fn render_models_tab(
         ui.add_space(8.0);
     }
 
-    // Local Token Analytics
     if let Some(analytics) = &state.token_analytics {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -441,7 +536,9 @@ fn render_models_tab(
             }
         });
     } else {
-        ui.label(RichText::new("Click Refresh to compute local token analytics.").color(p.text_muted));
+        ui.label(
+            RichText::new("Click Refresh to compute local token analytics.").color(p.text_muted),
+        );
     }
 }
 
@@ -452,7 +549,7 @@ fn render_customizations_tab(
 ) {
     let p = state.palette;
     ui.horizontal(|ui| {
-        ui.heading("Customizations (Rules, Skills & Plugins)");
+        ui.heading("Customizations");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Rescan").clicked() {
                 *action = Some(SettingsAction::RefreshCustomizations(true));
@@ -479,7 +576,6 @@ fn render_customizations_tab(
     });
     ui.add_space(8.0);
 
-    // Plugins
     if !cust.plugins.is_empty() {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -503,7 +599,6 @@ fn render_customizations_tab(
         ui.add_space(8.0);
     }
 
-    // Skills
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -557,7 +652,6 @@ fn render_account_tab(
     ui.heading("Account & Remote Control");
     ui.add_space(6.0);
 
-    // Account card
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -604,7 +698,7 @@ fn render_account_tab(
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.auth_code_draft)
-                            .desired_width(300.0)
+                            .desired_width(280.0)
                             .hint_text("Paste code here..."),
                     );
                     if ui
@@ -625,7 +719,6 @@ fn render_account_tab(
 
     ui.add_space(8.0);
 
-    // Remote Control + Native QR Code card
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let running = state
@@ -706,7 +799,7 @@ fn render_storage_tab(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.agy_path_draft)
-                    .desired_width(340.0)
+                    .desired_width(320.0)
                     .hint_text("Auto-detect from PATH"),
             );
             if ui.button("Save Path").clicked() {
@@ -716,7 +809,9 @@ fn render_storage_tab(
                 } else {
                     Some(trimmed)
                 };
-                *action = Some(SettingsAction::SaveSettings);
+                *action = Some(SettingsAction::SaveSettings {
+                    reload_fonts: false,
+                });
             }
         });
         ui.add_space(6.0);
