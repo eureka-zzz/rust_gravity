@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustgravity-core",
+    "crates/rustgravity-native",
+    "src-tauri",
+]
+
+[profile.release]
+strip = true

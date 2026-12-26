@@ -1,0 +1,15 @@
+[package]
+name = "rustgravity-native"
+version = "0.2.1"
+description = "Native egui desktop UI client for RustGravity (zero WebView2)"
+authors = ["Mukti"]
+license = "GPL-3.0-or-later"
+edition = "2021"
+
+[dependencies]
+rustgravity-core = { path = "../rustgravity-core" }
+eframe = "0.30"
+egui = "0.30"
+egui_commonmark = "0.19"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+rfd = "0.15"
