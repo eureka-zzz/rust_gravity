@@ -10,7 +10,10 @@ mod sidebar;
 mod state;
 mod theme;
 
-use crate::attachments::{attach_dropped_image_file, is_image_path, try_paste_clipboard_image};
+use crate::attachments::{
+    attach_dropped_image_file, detect_ctrl_v_rising_edge, is_image_path,
+    try_paste_clipboard_images,
+};
 
 use crate::chat::{render_chat_area, ChatAction};
 use crate::composer::{render_composer, ComposerAction};
@@ -59,6 +62,7 @@ struct RustGravityNativeApp {
     egui_ctx: egui::Context,
     focus_search_next: bool,
     focus_composer_next: bool,
+    prev_v_down: bool,
 }
 
 impl RustGravityNativeApp {
@@ -136,6 +140,7 @@ impl RustGravityNativeApp {
             egui_ctx: cc.egui_ctx.clone(),
             focus_search_next: false,
             focus_composer_next: false,
+            prev_v_down: false,
         };
 
         app.spawn_initial_hydration();
@@ -1193,6 +1198,25 @@ impl eframe::App for RustGravityNativeApp {
         self.drain_channels();
         self.handle_shortcuts(ctx);
 
+        // Catch Ctrl+V image paste BEFORE egui-winit swallows Key::V when clipboard has an image/file
+        let window_focused = ctx.input(|i| i.focused);
+        let had_text_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()))
+        });
+        let win_ctrl_v = detect_ctrl_v_rising_edge(&mut self.prev_v_down);
+        if window_focused && win_ctrl_v && !had_text_paste {
+            match try_paste_clipboard_images(ctx, self.storage.root_dir()) {
+                Ok(imgs) if !imgs.is_empty() => {
+                    self.state.attached_images.extend(imgs);
+                    self.focus_composer_next = true;
+                }
+                Ok(_) => {}
+                Err(e) => self.state.status_banner = Some(e),
+            }
+        }
+
         // Handle drag-and-drop images/files directly onto the window
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
@@ -1368,12 +1392,12 @@ impl eframe::App for RustGravityNativeApp {
                 ComposerAction::PickContextFile => self.spawn_pick_context_file(),
                 ComposerAction::AddProjectFolder => self.spawn_pick_project_folder(),
                 ComposerAction::PasteClipboardImage => {
-                    match try_paste_clipboard_image(ctx, self.storage.root_dir()) {
-                        Ok(Some(img)) => {
-                            self.state.attached_images.push(img);
+                    match try_paste_clipboard_images(ctx, self.storage.root_dir()) {
+                        Ok(imgs) if !imgs.is_empty() => {
+                            self.state.attached_images.extend(imgs);
                             self.focus_composer_next = true;
                         }
-                        Ok(None) => {}
+                        Ok(_) => {}
                         Err(e) => {
                             self.state.status_banner = Some(e);
                         }

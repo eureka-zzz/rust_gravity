@@ -743,6 +743,16 @@ pub fn render_composer(
                                 );
                                 ui.separator();
                                 if ui
+                                    .add(
+                                        egui::Button::new("Paste Image")
+                                            .min_size(Vec2::new(152.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ComposerAction::PasteClipboardImage);
+                                    state.composer_popup = ComposerPopup::None;
+                                }
+                                if ui
                                     .add(egui::Button::new("Files").min_size(Vec2::new(152.0, 26.0)))
                                     .clicked()
                                 {

@@ -15,63 +15,98 @@ pub fn is_image_path(path: &Path) -> bool {
     )
 }
 
-/// Reads an image from the native OS clipboard (Win32 / X11 / Wayland), saves it as PNG
-/// inside `<data_root>/attachments/`, and builds an `egui::TextureHandle` thumbnail.
-pub fn try_paste_clipboard_image(
+/// Detects a hardware `Ctrl+V` rising edge on Windows even when `egui-winit` swallows `Key::V`
+/// because the system clipboard holds an image or file list instead of plain text.
+#[cfg(windows)]
+pub fn detect_ctrl_v_rising_edge(prev_v_down: &mut bool) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+    const VK_CONTROL: i32 = 0x11;
+    const VK_V: i32 = 0x56;
+    let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL) as u16) & 0x8000 != 0 };
+    let v_down = unsafe { (GetAsyncKeyState(VK_V) as u16) & 0x8000 != 0 };
+    let rising = ctrl_down && v_down && !*prev_v_down;
+    *prev_v_down = v_down;
+    rising
+}
+
+#[cfg(not(windows))]
+pub fn detect_ctrl_v_rising_edge(_prev_v_down: &mut bool) -> bool {
+    false
+}
+
+/// Reads an image (bitmap screenshot OR copied image files from file manager) from the OS clipboard,
+/// saves bitmap pastes as PNG inside `<data_root>/attachments/`, and builds `egui::TextureHandle` thumbnails.
+pub fn try_paste_clipboard_images(
     ctx: &Context,
     data_root: &Path,
-) -> Result<Option<AttachedImage>, String> {
+) -> Result<Vec<AttachedImage>, String> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
-    let img = match clipboard.get_image() {
-        Ok(i) => i,
-        Err(_) => return Ok(None),
-    };
 
-    if img.width == 0 || img.height == 0 || img.bytes.len() < img.width * img.height * 4 {
-        return Ok(None);
+    // 1. Try raw RGBA bitmap (Snipping Tool, PrintScreen, browser "Copy Image")
+    if let Ok(img) = clipboard.get_image() {
+        if img.width > 0 && img.height > 0 && img.bytes.len() >= img.width * img.height * 4 {
+            let attach_dir = data_root.join("attachments");
+            fs::create_dir_all(&attach_dir)
+                .map_err(|e| format!("Failed creating attachments dir: {e}"))?;
+
+            let ts = now_ms();
+            let filename = format!("paste-{ts}.png");
+            let dest: PathBuf = attach_dir.join(&filename);
+
+            {
+                let file = File::create(&dest)
+                    .map_err(|e| format!("Failed creating {}: {e}", dest.display()))?;
+                let mut encoder = png::Encoder::new(
+                    BufWriter::new(file),
+                    img.width as u32,
+                    img.height as u32,
+                );
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| format!("PNG header error: {e}"))?;
+                writer
+                    .write_image_data(img.bytes.as_ref())
+                    .map_err(|e| format!("PNG encode error: {e}"))?;
+            }
+
+            let color_img =
+                ColorImage::from_rgba_unmultiplied([img.width, img.height], img.bytes.as_ref());
+            let tex = ctx.load_texture(
+                format!("attach_thumb_{ts}"),
+                color_img,
+                TextureOptions::LINEAR,
+            );
+
+            return Ok(vec![AttachedImage {
+                path: dest.to_string_lossy().replace('\\', "/"),
+                filename,
+                width: img.width,
+                height: img.height,
+                texture: Some(tex),
+            }]);
+        }
     }
 
-    let attach_dir = data_root.join("attachments");
-    fs::create_dir_all(&attach_dir)
-        .map_err(|e| format!("Failed creating attachments dir: {e}"))?;
-
-    let ts = now_ms();
-    let filename = format!("paste-{ts}.png");
-    let dest: PathBuf = attach_dir.join(&filename);
-
-    {
-        let file = File::create(&dest)
-            .map_err(|e| format!("Failed creating {}: {e}", dest.display()))?;
-        let mut encoder = png::Encoder::new(
-            BufWriter::new(file),
-            img.width as u32,
-            img.height as u32,
-        );
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("PNG header error: {e}"))?;
-        writer
-            .write_image_data(img.bytes.as_ref())
-            .map_err(|e| format!("PNG encode error: {e}"))?;
+    // 2. Fallback: copied image file(s) from Windows Explorer / file manager (`CF_HDROP`)
+    if let Ok(files) = clipboard.get().file_list() {
+        let mut out = Vec::new();
+        for path in files {
+            if is_image_path(&path) && path.is_file() {
+                out.push(attach_dropped_image_file(ctx, &path));
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
     }
 
-    let color_img = ColorImage::from_rgba_unmultiplied([img.width, img.height], img.bytes.as_ref());
-    let tex = ctx.load_texture(
-        format!("attach_thumb_{ts}"),
-        color_img,
-        TextureOptions::LINEAR,
-    );
-
-    Ok(Some(AttachedImage {
-        path: dest.to_string_lossy().replace('\\', "/"),
-        filename,
-        width: img.width,
-        height: img.height,
-        texture: Some(tex),
-    }))
+    Ok(Vec::new())
 }
 
 /// Loads a dropped local image file into an `AttachedImage` (with PNG thumbnail when applicable).
