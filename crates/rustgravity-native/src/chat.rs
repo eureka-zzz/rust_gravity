@@ -1,14 +1,15 @@
 use crate::overview_panel::{render_conv_more_menu, OverviewAction};
 use crate::state::{format_relative_age, NativeAppState};
 use crate::theme::{
-    card_frame, icon_button, paint_icon, status_pill, user_bubble_frame, IconKind,
+    card_frame, icon_button, paint_icon, status_pill, user_bubble_frame, IconKind, Palette,
 };
-use egui::{Label, Margin, RichText, ScrollArea, Stroke, TextWrapMode};
+use egui::{Color32, Label, Margin, RichText, Rounding, ScrollArea, Stroke, TextWrapMode, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use rustgravity_core::models::{ExecutionMode, StepKind, StepStatus};
 
 pub enum ChatAction {
     ExpandSidebar,
+    NewChatInProject(Option<String>),
     ToggleOverview,
     ToggleRightPanel,
     InspectToolOutput,
@@ -22,10 +23,174 @@ pub enum ChatAction {
     Overview(OverviewAction),
 }
 
+fn is_table_separator_line(line: &str) -> bool {
+    let t = line.trim();
+    if !t.contains('|') || !t.contains('-') {
+        return false;
+    }
+    t.chars()
+        .all(|c| c == '|' || c == '-' || c == ':' || c == ' ' || c == '\t')
+}
+
+fn parse_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim().trim_start_matches('|').trim_end_matches('|');
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+/// Renders Markdown while intercepting GFM tables and drawing them with strict per-column word wrapping
+/// so tables NEVER overflow or clip even when the Right Panel is open.
+fn render_markdown_with_wrapped_tables(
+    ui: &mut Ui,
+    p: Palette,
+    md_cache: &mut CommonMarkCache,
+    text: &str,
+    max_w: f32,
+) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    let mut md_buf = String::new();
+    let mut in_code_fence = false;
+
+    let flush_md = |buf: &mut String, ui: &mut Ui, cache: &mut CommonMarkCache| {
+        if !buf.trim().is_empty() {
+            ui.scope(|ui| {
+                ui.set_max_width(max_w);
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+                CommonMarkViewer::new()
+                    .max_image_width(Some((max_w - 8.0).max(120.0) as usize))
+                    .show(ui, cache, buf);
+            });
+        }
+        buf.clear();
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim_start().starts_with("```") {
+            in_code_fence = !in_code_fence;
+            md_buf.push_str(line);
+            md_buf.push('\n');
+            i += 1;
+            continue;
+        }
+
+        if !in_code_fence
+            && line.contains('|')
+            && i + 1 < lines.len()
+            && is_table_separator_line(lines[i + 1])
+        {
+            flush_md(&mut md_buf, ui, md_cache);
+            let headers = parse_table_row(line);
+            let col_count = headers.len().max(1);
+            i += 2;
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                rows.push(parse_table_row(lines[i]));
+                i += 1;
+            }
+            render_wrapped_gfm_table(ui, p, md_cache, &headers, &rows, col_count, max_w);
+            ui.add_space(6.0);
+            continue;
+        }
+
+        md_buf.push_str(line);
+        md_buf.push('\n');
+        i += 1;
+    }
+
+    flush_md(&mut md_buf, ui, md_cache);
+}
+
+fn render_wrapped_gfm_table(
+    ui: &mut Ui,
+    p: Palette,
+    md_cache: &mut CommonMarkCache,
+    headers: &[String],
+    rows: &[Vec<String>],
+    col_count: usize,
+    max_w: f32,
+) {
+    let table_inner_w = (max_w - 20.0).max(160.0);
+    let gap = 8.0;
+    let total_gaps = gap * (col_count.saturating_sub(1) as f32);
+    let col_w = ((table_inner_w - total_gaps) / (col_count as f32)).max(48.0);
+
+    egui::Frame::none()
+        .fill(p.bg_elevated)
+        .stroke(Stroke::new(1.0, p.border_card))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_max_width(table_inner_w);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+
+            // Header row
+            egui::Frame::none()
+                .fill(p.bg_pill)
+                .rounding(Rounding::same(5.0))
+                .inner_margin(Margin::symmetric(4.0, 5.0))
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for c_idx in 0..col_count {
+                            let h_text = headers.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_max_width(col_w);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(h_text).strong().color(p.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                });
+
+            // Data rows
+            for (r_idx, row) in rows.iter().enumerate() {
+                if r_idx > 0 {
+                    ui.separator();
+                } else {
+                    ui.add_space(4.0);
+                }
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for c_idx in 0..col_count {
+                        let cell = row.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(col_w);
+                                ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+                                if cell.contains("**") || cell.contains('`') || cell.contains('[') {
+                                    CommonMarkViewer::new().show(ui, md_cache, cell);
+                                } else {
+                                    ui.add(
+                                        Label::new(RichText::new(cell).color(p.text_secondary))
+                                            .wrap(),
+                                    );
+                                }
+                            },
+                        );
+                    }
+                });
+            }
+        });
+}
+
 /// 1:1 Rust translation of `src/ui/chat.ts` + `.rg-canvas-header` + `.rg-chat-column` (`780px`).
 pub fn render_chat_area(
     ctx: &egui::Context,
-    state: &NativeAppState,
+    state: &mut NativeAppState,
     md_cache: &mut CommonMarkCache,
 ) -> Option<ChatAction> {
     let p = state.palette;
@@ -38,18 +203,19 @@ pub fn render_chat_area(
                 .inner_margin(Margin::ZERO),
         )
         .show(ctx, |ui| {
-            let active_conv = state.active_conversation();
-            let proj_name = state
-                .effective_project_id()
+            let eff_proj_id = state.effective_project_id();
+            let proj_name = eff_proj_id
+                .as_deref()
                 .and_then(|pid| state.projects.iter().find(|pr| pr.id == pid))
-                .map(|pr| pr.name.as_str())
-                .unwrap_or("Workspace");
-            let conv_title = active_conv
-                .map(|c| c.title.as_str())
-                .unwrap_or("New Conversation");
+                .map(|pr| pr.name.clone())
+                .unwrap_or_else(|| "Workspace".to_string());
+            let conv_title = state
+                .active_conversation()
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "New Conversation".to_string());
+            let active_cid_opt = state.active_conv_id.clone();
 
-            let has_running_tool = state
-                .active_conv_id
+            let has_running_tool = active_cid_opt
                 .as_deref()
                 .and_then(|cid| state.transcripts.get(cid))
                 .map(|t| {
@@ -82,20 +248,35 @@ pub fn render_chat_area(
                         {
                             action = Some(ChatAction::ExpandSidebar);
                         }
-                        ui.label(RichText::new(proj_name).color(p.text_muted));
+
+                        // Clickable Project breadcrumb button -> opens a new chat in that project!
+                        let proj_btn = egui::Button::new(
+                            RichText::new(&proj_name).color(p.text_secondary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(6.0));
+                        if ui
+                            .add(proj_btn)
+                            .on_hover_text(format!("New chat in {proj_name}"))
+                            .clicked()
+                        {
+                            action = Some(ChatAction::NewChatInProject(eff_proj_id.clone()));
+                        }
+
                         ui.label(RichText::new("/").color(p.text_muted));
                         ui.add(
-                            Label::new(RichText::new(conv_title).strong().color(p.text_primary))
+                            Label::new(RichText::new(&conv_title).strong().color(p.text_primary))
                                 .truncate(),
                         );
 
-                        if let Some(cid) = state.active_conv_id.as_deref() {
+                        if let Some(cid) = active_cid_opt.as_deref() {
                             if state.is_conv_busy(cid) {
                                 ui.spinner();
                             }
                         }
 
-                        // Right 3 vector icon buttons: Right Panel, Overview, Conv More (zero tofu boxes!)
+                        // Right 3 vector icon buttons: Right Panel, Overview, Vertical 3-Dots More Menu
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -132,7 +313,7 @@ pub fn render_chat_area(
                     });
                 });
 
-            // Sticky top health / auth banner (matches `.rg-sticky-top-slot`)
+            // Sticky top health / auth banner
             if let Some(banner) = &state.status_banner {
                 egui::Frame::none()
                     .inner_margin(Margin::symmetric(20.0, 6.0))
@@ -190,6 +371,9 @@ pub fn render_chat_area(
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
+                    // Enable text selection ONLY inside the chat transcript area (not GUI chrome!)
+                    ui.style_mut().interaction.selectable_labels = true;
+
                     egui::Frame::none()
                         .inner_margin(Margin {
                             left: side_pad,
@@ -202,7 +386,7 @@ pub fn render_chat_area(
                             ui.set_max_width(col_w);
                             ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
 
-                            let Some(cid) = state.active_conv_id.clone() else {
+                            let Some(cid) = active_cid_opt.clone() else {
                                 render_empty_hero(ui, p);
                                 return;
                             };
@@ -220,7 +404,7 @@ pub fn render_chat_area(
                                 let verbose = state.settings.conversation_steps == "verbose";
 
                                 for (idx, turn) in turns.iter().enumerate() {
-                                    // User message bubble: right-aligned (max 78% of column width), matching `.rg-user-msg`
+                                    // User message bubble: right-aligned (max 78% of column width)
                                     let bubble_max = (col_w * 0.78).max(160.0);
                                     let left_push = (col_w - bubble_max).max(0.0);
                                     egui::Frame::none()
@@ -233,21 +417,26 @@ pub fn render_chat_area(
                                         .show(ui, |ui| {
                                             ui.set_max_width(bubble_max);
                                             user_bubble_frame(p).show(ui, |ui| {
-                                                ui.set_max_width(bubble_max - 28.0);
+                                                let inner_w = (bubble_max - 28.0).max(120.0);
+                                                ui.set_max_width(inner_w);
                                                 ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-                                                CommonMarkViewer::new()
-                                                    .max_image_width(Some((bubble_max - 28.0) as usize))
-                                                    .show(ui, md_cache, &turn.user_text);
+                                                render_markdown_with_wrapped_tables(
+                                                    ui,
+                                                    p,
+                                                    md_cache,
+                                                    &turn.user_text,
+                                                    inner_w,
+                                                );
                                             });
                                         });
                                     ui.add_space(10.0);
 
-                                    // Assistant steps
+                                    // Assistant steps (left-aligned, strictly wrapped to `col_w`)
                                     for step in &turn.steps {
                                         match step.kind {
                                             StepKind::Thinking => {
                                                 card_frame(p).show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
+                                                    ui.set_max_width(col_w - 24.0);
                                                     let dur = step
                                                         .duration_seconds
                                                         .map(|d| format!(" - {:.1}s", d))
@@ -302,7 +491,7 @@ pub fn render_chat_area(
                                                     StepStatus::Error => p.accent_red,
                                                 };
                                                 card_frame(p).show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
+                                                    ui.set_max_width(col_w - 24.0);
                                                     ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new(format!(
@@ -381,9 +570,13 @@ pub fn render_chat_area(
                                                 ui.add_space(6.0);
                                             }
                                             StepKind::AgentResponse => {
-                                                CommonMarkViewer::new()
-                                                    .max_image_width(Some(720))
-                                                    .show(ui, md_cache, &step.text);
+                                                render_markdown_with_wrapped_tables(
+                                                    ui,
+                                                    p,
+                                                    md_cache,
+                                                    &step.text,
+                                                    col_w,
+                                                );
                                                 ui.add_space(8.0);
                                             }
                                             StepKind::UserInput => {}
@@ -403,7 +596,7 @@ pub fn render_chat_area(
                                         });
                                     }
 
-                                    // Inline permission required card (1:1 with `chat.ts`)
+                                    // Inline permission required card
                                     let has_denial = idx == last_idx
                                         && !state.dismissed_denial_turns.contains(&turn.turn_id)
                                         && (!turn.denied_actions.is_empty()
@@ -412,7 +605,7 @@ pub fn render_chat_area(
                                             }));
                                     if has_denial {
                                         card_frame(p).show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
+                                            ui.set_max_width(col_w - 24.0);
                                             let denied_desc = if turn.denied_actions.is_empty() {
                                                 "Tool execution blocked in Request Review"
                                                     .to_string()
@@ -452,7 +645,7 @@ pub fn render_chat_area(
                                         ui.add_space(6.0);
                                     }
 
-                                    // Turn footer (`Copy` + age + tokens)
+                                    // Turn footer
                                     ui.horizontal(|ui| {
                                         let full_resp: String = turn
                                             .steps
@@ -488,7 +681,7 @@ pub fn render_chat_area(
 
                             if let Some(err) = state.last_error_by_conv.get(&cid) {
                                 card_frame(p).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_max_width(col_w - 24.0);
                                     ui.label(
                                         RichText::new("Session Error")
                                             .strong()
@@ -504,7 +697,7 @@ pub fn render_chat_area(
     action
 }
 
-fn render_empty_hero(ui: &mut egui::Ui, p: crate::theme::Palette) {
+fn render_empty_hero(ui: &mut egui::Ui, p: Palette) {
     ui.add_space(64.0);
     ui.vertical_centered(|ui| {
         paint_icon(ui, IconKind::Logo, 38.0, p.accent_blue);

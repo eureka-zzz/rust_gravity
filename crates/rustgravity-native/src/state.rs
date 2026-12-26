@@ -19,6 +19,14 @@ pub enum RightPanelTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerPopup {
+    None,
+    AddContext,
+    Model,
+    Mode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Appearance,
@@ -99,7 +107,9 @@ pub struct NativeAppState {
     pub sidebar_search: String,
     pub collapsed_projects: HashSet<String>,
     pub draft_text: String,
-    pub composer_preview_open: bool,
+    pub composer_popup: ComposerPopup,
+    pub model_hover_submenu: Option<String>,
+    pub conv_menu_open: bool,
 
     // Rename modal state
     pub renaming_conv_id: Option<String>,
@@ -171,7 +181,9 @@ impl NativeAppState {
             sidebar_search: String::new(),
             collapsed_projects: HashSet::new(),
             draft_text: String::new(),
-            composer_preview_open: false,
+            composer_popup: ComposerPopup::None,
+            model_hover_submenu: None,
+            conv_menu_open: false,
             renaming_conv_id: None,
             rename_draft: String::new(),
             right_panel_open: false,

@@ -1,6 +1,9 @@
 use crate::state::{format_relative_age, NativeAppState};
-use crate::theme::{icon_button, mini_icon_button, paint_icon, IconKind, Palette};
-use egui::{Color32, Label, Margin, RichText, Rounding, ScrollArea, Sense, Stroke, Ui};
+use crate::theme::{
+    icon_button, mini_icon_button, paint_chevron_rotated, paint_icon, paint_icon_in_rect, IconKind,
+    Palette,
+};
+use egui::{Color32, Label, Margin, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Ui, Vec2};
 use rustgravity_core::models::ConversationMeta;
 use std::collections::HashMap;
 
@@ -55,18 +58,35 @@ pub fn render_sidebar(
                         .inner_margin(Margin::symmetric(10.0, 8.0)),
                 )
                 .show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        paint_icon(ui, IconKind::Settings, 14.0, p.text_secondary);
-                        let btn = egui::Button::new(
-                            RichText::new("Settings").color(p.text_secondary),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(7.0));
-                        if ui.add_sized([ui.available_width(), 28.0], btn).clicked() {
-                            action = Some(SidebarAction::OpenSettings);
-                        }
-                    });
+                    // Unified full-row Settings button: tight 8px icon-label gap + gray hover highlight
+                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 32.0),
+                        Sense::click(),
+                    );
+                    if row_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(row_rect, Rounding::same(7.0), p.bg_pill);
+                    }
+                    let fg = if row_resp.hovered() {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    };
+                    let icon_rect = Rect::from_center_size(
+                        egui::pos2(row_rect.left() + 16.0, row_rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    paint_icon_in_rect(ui.painter(), icon_rect, IconKind::Settings, fg);
+                    ui.painter().text(
+                        egui::pos2(row_rect.left() + 31.0, row_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "Settings",
+                        egui::FontId::proportional(13.0),
+                        fg,
+                    );
+                    if row_resp.clicked() {
+                        action = Some(SidebarAction::OpenSettings);
+                    }
                 });
 
             // Top sidebar header + New Conversation + Search (matches `.rg-sidebar-top`)
@@ -256,22 +276,48 @@ pub fn render_sidebar(
                                         .inner_margin(Margin::symmetric(4.0, 3.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                let chev = if is_collapsed {
-                                                    IconKind::ChevronRight
-                                                } else {
-                                                    IconKind::ChevronDown
-                                                };
-                                                if mini_icon_button(
-                                                    ui,
-                                                    p,
-                                                    chev,
-                                                    if is_collapsed {
+                                                let open_t = ui.ctx().animate_bool(
+                                                    ui.make_persistent_id(format!(
+                                                        "proj_chev_{}",
+                                                        proj.id
+                                                    )),
+                                                    !is_collapsed,
+                                                );
+                                                let (chev_rect, chev_resp) = ui
+                                                    .allocate_exact_size(
+                                                        Vec2::splat(20.0),
+                                                        Sense::click(),
+                                                    );
+                                                if chev_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        chev_rect,
+                                                        Rounding::same(4.0),
+                                                        p.bg_pill_hover,
+                                                    );
+                                                }
+                                                let angle = (1.0 - open_t)
+                                                    * -std::f32::consts::FRAC_PI_2;
+                                                let ic_rect = Rect::from_center_size(
+                                                    chev_rect.center(),
+                                                    Vec2::splat(11.0),
+                                                );
+                                                paint_chevron_rotated(
+                                                    ui.painter(),
+                                                    ic_rect,
+                                                    angle,
+                                                    if chev_resp.hovered() {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                );
+                                                if chev_resp
+                                                    .on_hover_text(if is_collapsed {
                                                         "Expand"
                                                     } else {
                                                         "Collapse"
-                                                    },
-                                                )
-                                                .clicked()
+                                                    })
+                                                    .clicked()
                                                 {
                                                     action = Some(
                                                         SidebarAction::ToggleProjectCollapse(

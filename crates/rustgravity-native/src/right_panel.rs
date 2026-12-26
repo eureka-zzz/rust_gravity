@@ -123,6 +123,7 @@ fn render_review_tab(
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::same(8.0))
         .show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
             ScrollArea::both()
                 .id_salt("right_review_diff_text")
                 .show(ui, |ui| {
@@ -238,6 +239,7 @@ fn render_files_tab(
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::same(8.0))
         .show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
             ScrollArea::both()
                 .id_salt("right_file_preview_body")
                 .show(ui, |ui| {

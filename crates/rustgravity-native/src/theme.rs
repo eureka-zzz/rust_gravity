@@ -296,6 +296,20 @@ pub fn mini_icon_button(
     resp.on_hover_text(tooltip)
 }
 
+/// Smoothly rotated vector chevron (angle = 0.0 -> pointing down, PI -> pointing up, -PI/2 -> pointing right).
+pub fn paint_chevron_rotated(painter: &egui::Painter, rect: Rect, angle_rad: f32, color: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.28;
+    let h = rect.height() * 0.16;
+    let raw = [(-w, -h), (0.0, h), (w, -h)];
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let pts: Vec<egui::Pos2> = raw
+        .iter()
+        .map(|&(x, y)| pos2(c.x + x * cos_a - y * sin_a, c.y + x * sin_a + y * cos_a))
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+}
+
 pub fn paint_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Color32) {
     let s = Stroke::new(1.5, color);
     let c = rect.center();
@@ -440,10 +454,10 @@ pub fn install_system_fonts(ctx: &egui::Context, font_family: &str) {
     ];
 
     let mono_candidates: &[&str] = &[
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\consola.ttf",
-        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     ];
 
@@ -538,6 +552,8 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> Palette {
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style.wrap_mode = Some(TextWrapMode::Wrap);
+    // Keep GUI chrome non-selectable; chat transcript & file previews opt-in locally.
+    style.interaction.selectable_labels = false;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.window_margin = Margin::same(14.0);
@@ -559,7 +575,7 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> Palette {
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(base_size - 1.0, FontFamily::Monospace),
+        FontId::new(base_size - 0.5, FontFamily::Monospace),
     );
     style.text_styles.insert(
         TextStyle::Small,

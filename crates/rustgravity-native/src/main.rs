@@ -15,7 +15,7 @@ use crate::overview_panel::{format_transcript_markdown, render_floating_overview
 use crate::right_panel::{render_right_panel, RightPanelAction};
 use crate::settings_modal::{render_settings_modal, SettingsAction};
 use crate::sidebar::{render_sidebar, SidebarAction};
-use crate::state::{BgResult, NativeAppState, RightPanelTab, SettingsTab};
+use crate::state::{BgResult, ComposerPopup, NativeAppState, RightPanelTab, SettingsTab};
 use crate::theme::{apply_theme, install_system_fonts, play_native_chime, status_pill};
 use egui::{Key, Margin, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
@@ -929,6 +929,9 @@ impl RustGravityNativeApp {
         if escape {
             self.state.settings_open = false;
             self.state.overview_open = false;
+            self.state.conv_menu_open = false;
+            self.state.composer_popup = ComposerPopup::None;
+            self.state.model_hover_submenu = None;
             self.state.renaming_conv_id = None;
         }
         if toggle_sidebar {
@@ -1299,13 +1302,10 @@ impl eframe::App for RustGravityNativeApp {
             }
         }
 
-        // 3. Bottom Floating Pill Composer (`composer.ts` 1:1 + live Markdown preview)
-        if let Some(comp_act) = render_composer(
-            ctx,
-            &mut self.state,
-            &mut self.md_cache,
-            &mut self.focus_composer_next,
-        ) {
+        // 3. Bottom Floating Pill Composer (upward popups + realtime inline formatting)
+        if let Some(comp_act) =
+            render_composer(ctx, &mut self.state, &mut self.focus_composer_next)
+        {
             match comp_act {
                 ComposerAction::UpdateConfig {
                     model,
@@ -1328,10 +1328,14 @@ impl eframe::App for RustGravityNativeApp {
             }
         }
 
-        // 4. Center Chat Canvas (`chat.ts` 1:1)
-        if let Some(chat_act) = render_chat_area(ctx, &self.state, &mut self.md_cache) {
+        // 4. Center Chat Canvas (`chat.ts` 1:1 + wrapped GFM tables + clickable breadcrumb)
+        if let Some(chat_act) = render_chat_area(ctx, &mut self.state, &mut self.md_cache) {
             match chat_act {
                 ChatAction::ExpandSidebar => self.state.sidebar_open = true,
+                ChatAction::NewChatInProject(pid) => {
+                    self.create_conversation_for_project(pid);
+                    self.focus_composer_next = true;
+                }
                 ChatAction::ToggleOverview => {
                     self.state.overview_open = !self.state.overview_open;
                     if self.state.overview_open {

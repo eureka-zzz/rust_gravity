@@ -1,25 +1,14 @@
-use crate::state::NativeAppState;
+use crate::state::{ComposerPopup, NativeAppState};
 use crate::theme::{
-    card_frame, composer_pill_frame, paint_icon_in_rect, status_pill, IconKind, Palette,
+    card_frame, composer_pill_frame, paint_chevron_rotated, paint_icon_in_rect, status_pill,
+    IconKind, Palette,
 };
-use egui::{Color32, Key, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, TextWrapMode, Ui, Vec2};
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui::{
+    pos2, Align2, Area, Color32, Id, Key, Margin, Order, Pos2, Rect, Response, RichText, Rounding,
+    Sense, Stroke, TextWrapMode, Ui, Vec2,
+};
 use rustgravity_core::models::{ExecutionMode, ModelEntry, QuotaSnapshot, SendKey};
 use std::collections::{HashMap, HashSet};
-
-fn has_markdown_formatting(text: &str) -> bool {
-    text.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with("- ")
-            || t.starts_with("* ")
-            || t.starts_with("# ")
-            || t.starts_with("## ")
-            || t.starts_with("### ")
-            || t.starts_with("> ")
-            || t.starts_with("```")
-    }) || text.contains("**")
-        || text.contains('`')
-}
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/usage", "Show server quota (%) and local token usage stats"),
@@ -76,12 +65,103 @@ pub enum ComposerAction {
     AddProjectFolder,
 }
 
+/// Realtime in-place text formatting directly inside the message input (no separate preview box):
+/// typing `- ` or `* ` at line start immediately transforms into `• ` (bullet dot).
+fn apply_inline_text_transforms(draft: &mut String) {
+    let mut changed = false;
+    let mut out = String::with_capacity(draft.len() + 8);
+    let mut first = true;
+    for line in draft.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let leading_spaces = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[leading_spaces..];
+        if let Some(after) = rest.strip_prefix("- ") {
+            out.push_str(&line[..leading_spaces]);
+            out.push_str("• ");
+            out.push_str(after);
+            changed = true;
+        } else if let Some(after) = rest.strip_prefix("* ") {
+            out.push_str(&line[..leading_spaces]);
+            out.push_str("• ");
+            out.push_str(after);
+            changed = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if changed {
+        *draft = out;
+    }
+}
+
+/// Pill trigger button with animated rotating chevron (same vector chevron as sidebar projects!).
+fn pill_dropdown_button(
+    ui: &mut Ui,
+    p: Palette,
+    id_salt: &str,
+    label: &str,
+    is_open: bool,
+    tooltip: &str,
+) -> Response {
+    let open_t = ui.ctx().animate_bool(ui.make_persistent_id(id_salt), is_open);
+    let font_id = egui::FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, p.text_primary);
+    let pad_x = 10.0;
+    let chev_w = 14.0;
+    let total_w = galley.size().x + pad_x * 2.0 + chev_w + 4.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::click());
+
+    let fill = if is_open || resp.hovered() {
+        p.bg_pill_hover
+    } else {
+        p.bg_pill
+    };
+    let stroke_c = if is_open {
+        p.accent_blue
+    } else {
+        p.border_card
+    };
+    ui.painter()
+        .rect(rect, Rounding::same(8.0), fill, Stroke::new(1.0, stroke_c));
+
+    let text_pos = pos2(
+        rect.left() + pad_x,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, p.text_primary);
+
+    // Smoothly rotates chevron from down (0) to up (PI) when opened
+    let chev_rect = Rect::from_center_size(
+        pos2(rect.right() - pad_x - 4.0, rect.center().y),
+        Vec2::splat(11.0),
+    );
+    paint_chevron_rotated(
+        ui.painter(),
+        chev_rect,
+        open_t * std::f32::consts::PI,
+        if is_open || resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_muted
+        },
+    );
+
+    resp.on_hover_text(tooltip)
+}
+
 struct ModelGroup {
     family_label: String,
     entries: Vec<ModelEntry>,
 }
 
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const ORCH_KEY: &str = "__orchestrator__";
+const USAGE_KEY: &str = "__usage__";
 
 pub fn format_effort_label(effort: Option<&str>) -> String {
     let Some(raw) = effort else {
@@ -232,14 +312,13 @@ fn group_models_by_family(models: &[ModelEntry], fallback_id: &str) -> Vec<Model
     groups
 }
 
-/// Draws a tiny circular quota ring matching `renderQuotaRingSvg` in `src/ui/composer.ts`.
 fn draw_quota_ring(ui: &mut Ui, p: Palette, remaining_fraction: f64, disabled: bool, size: f32) {
     let clamped = if disabled {
         0.0
     } else {
         remaining_fraction.clamp(0.0, 1.0) as f32
     };
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter_at(rect);
     let center = rect.center();
     let radius = (size - 2.5) * 0.5;
@@ -267,8 +346,7 @@ fn draw_quota_ring(ui: &mut Ui, p: Palette, remaining_fraction: f64, disabled: b
     }
 }
 
-fn render_usage_hover_submenu(ui: &mut Ui, p: Palette, snapshot: Option<&QuotaSnapshot>) {
-    ui.set_min_width(230.0);
+fn render_usage_card_body(ui: &mut Ui, p: Palette, snapshot: Option<&QuotaSnapshot>) {
     ui.label(RichText::new("Usage").small().strong().color(p.text_muted));
     ui.separator();
 
@@ -300,7 +378,10 @@ fn render_usage_hover_submenu(ui: &mut Ui, p: Palette, snapshot: Option<&QuotaSn
             let pct_label = if b.disabled {
                 "disabled".to_string()
             } else {
-                format!("{}% left", (b.remaining_fraction.clamp(0.0, 1.0) * 100.0).round() as u32)
+                format!(
+                    "{}% left",
+                    (b.remaining_fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+                )
             };
             let win_label = match b.window.as_str() {
                 "weekly" => "Weekly limit",
@@ -319,26 +400,37 @@ fn render_usage_hover_submenu(ui: &mut Ui, p: Palette, snapshot: Option<&QuotaSn
     }
 }
 
-/// 1:1 Rust translation of `src/ui/composer.ts` + live Markdown formatting preview.
+/// Floating Antigravity-style composer with upward-opening popups, animated chevrons,
+/// and realtime in-place inline formatting (`- ` -> `• `).
 pub fn render_composer(
     ctx: &egui::Context,
     state: &mut NativeAppState,
-    md_cache: &mut CommonMarkCache,
     focus_composer_next: &mut bool,
 ) -> Option<ComposerAction> {
     let p = state.palette;
     let (cur_model, cur_effort, cur_mode) = state.active_model_effort_mode();
     let mut action: Option<ComposerAction> = None;
-    let mut composer_pill_rect: Option<egui::Rect> = None;
+
+    let mut composer_pill_rect: Option<Rect> = None;
+    let mut context_btn_rect: Option<Rect> = None;
+    let mut model_btn_rect: Option<Rect> = None;
+    let mut mode_btn_rect: Option<Rect> = None;
+    let mut trigger_clicked_this_frame = false;
 
     egui::TopBottomPanel::bottom("rg_composer_panel")
         .resizable(true)
-        .default_height(148.0)
+        .default_height(142.0)
         .min_height(114.0)
         .frame(
             egui::Frame::none()
                 .fill(p.bg_canvas)
-                .inner_margin(Margin::symmetric(16.0, 10.0)),
+                // Bottom margin = 20px so the composer pill floats cleanly above the bottom edge!
+                .inner_margin(Margin {
+                    left: 16.0,
+                    right: 16.0,
+                    top: 6.0,
+                    bottom: 20.0,
+                }),
         )
         .show(ctx, |ui| {
             let avail = ui.available_width();
@@ -355,7 +447,7 @@ pub fn render_composer(
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
 
-                    // Queued prompts bar (matches `.rg-queue-bar`)
+                    // Queued prompts bar
                     if let Some(cid) = state.active_conv_id.clone() {
                         if let Some(queue) = state.queued_prompts_by_conv.get(&cid) {
                             if !queue.is_empty() {
@@ -381,36 +473,8 @@ pub fn render_composer(
                         }
                     }
 
-                    // Floating pill box (matches `.rg-composer-box`)
+                    // Elevated floating pill box
                     let pill_resp = composer_pill_frame(p).show(ui, |ui| {
-                        // Compact Markdown text formatting toolbar + Live Preview toggle
-                        ui.horizontal(|ui| {
-                            for (label, tip, snippet) in [
-                                ("B", "Bold (**text**)", "**bold**"),
-                                ("I", "Italic (*text*)", "*italic*"),
-                                ("</>", "Inline code (`code`)", "`code`"),
-                                ("```", "Code block", "\n```\n\n```\n"),
-                                (">", "Blockquote", "\n> "),
-                                ("List", "Bullet list (- item)", "\n- "),
-                                ("H2", "Heading (## title)", "\n## "),
-                            ] {
-                                if ui.small_button(label).on_hover_text(tip).clicked() {
-                                    state.draft_text.push_str(snippet);
-                                    *focus_composer_next = true;
-                                }
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .selectable_label(state.composer_preview_open, "Preview")
-                                    .on_hover_text("Toggle live Markdown formatting preview")
-                                    .clicked()
-                                {
-                                    state.composer_preview_open = !state.composer_preview_open;
-                                }
-                            });
-                        });
-                        ui.add_space(3.0);
-
                         let placeholder = match state.settings.send_key {
                             SendKey::CtrlEnter => {
                                 "Ask Antigravity anything... (@ file, / command, Ctrl+Enter to send)"
@@ -420,12 +484,15 @@ pub fn render_composer(
 
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut state.draft_text)
-                                .id(egui::Id::new("rg_composer_input"))
+                                .id(Id::new("rg_composer_input"))
                                 .hint_text(placeholder)
                                 .frame(false)
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY),
                         );
+                        if resp.changed() {
+                            apply_inline_text_transforms(&mut state.draft_text);
+                        }
                         if *focus_composer_next {
                             resp.request_focus();
                             *focus_composer_next = false;
@@ -446,93 +513,76 @@ pub fn render_composer(
                             }
                         }
 
-                        // Live formatted Markdown preview (placed AFTER TextEdit so it NEVER shifts TextEdit ID/focus!)
-                        let show_preview = !state.draft_text.trim().is_empty()
-                            && (state.composer_preview_open
-                                || has_markdown_formatting(&state.draft_text));
-                        if show_preview {
-                            ui.add_space(4.0);
-                            egui::Frame::none()
-                                .fill(p.bg_code)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                .rounding(Rounding::same(8.0))
-                                .inner_margin(Margin::symmetric(10.0, 6.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Formatted Preview")
-                                            .small()
-                                            .color(p.text_muted),
-                                    );
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("rg_composer_live_preview")
-                                        .max_height(110.0)
-                                        .show(ui, |ui| {
-                                            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-                                            CommonMarkViewer::new().show(
-                                                ui,
-                                                md_cache,
-                                                &state.draft_text,
-                                            );
-                                        });
-                                });
-                        }
+                        ui.add_space(8.0);
 
-                        ui.add_space(6.0);
-
-                        // Controls bar (matches `.rg-composer-controls`)
+                        // Bottom controls row inside pill
                         ui.horizontal(|ui| {
-                            // Left: `+` Add Context Menu + Cascading Model Picker
-                            egui::menu::menu_button(
-                                ui,
-                                RichText::new("+").strong().color(p.text_secondary),
-                                |ui| {
-                                    ui.set_min_width(160.0);
-                                    ui.label(
-                                        RichText::new("Add Context")
-                                            .small()
-                                            .strong()
-                                            .color(p.text_muted),
-                                    );
-                                    ui.separator();
-                                    if ui.button("Files").clicked() {
-                                        action = Some(ComposerAction::PickContextFile);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Folder").clicked() {
-                                        action = Some(ComposerAction::AddProjectFolder);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("@  Mentions").clicked() {
-                                        if !state.draft_text.is_empty()
-                                            && !state.draft_text.ends_with(' ')
-                                        {
-                                            state.draft_text.push(' ');
-                                        }
-                                        state.draft_text.push('@');
-                                        *focus_composer_next = true;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("/  Actions").clicked() {
-                                        state.draft_text = "/".to_string();
-                                        *focus_composer_next = true;
-                                        ui.close_menu();
-                                    }
+                            // `+` Add Context trigger (opens UPWARD!)
+                            let ctx_open = state.composer_popup == ComposerPopup::AddContext;
+                            let (c_rect, c_resp) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                            let c_fill = if ctx_open || c_resp.hovered() {
+                                p.bg_pill_hover
+                            } else {
+                                p.bg_pill
+                            };
+                            ui.painter().rect(
+                                c_rect,
+                                Rounding::same(7.0),
+                                c_fill,
+                                Stroke::new(
+                                    1.0,
+                                    if ctx_open { p.accent_blue } else { p.border_card },
+                                ),
+                            );
+                            paint_icon_in_rect(
+                                ui.painter(),
+                                Rect::from_center_size(c_rect.center(), Vec2::splat(13.0)),
+                                IconKind::Plus,
+                                if ctx_open || c_resp.hovered() {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
                                 },
                             );
+                            context_btn_rect = Some(c_rect);
+                            if c_resp.on_hover_text("Add Context").clicked() {
+                                trigger_clicked_this_frame = true;
+                                state.composer_popup = if ctx_open {
+                                    ComposerPopup::None
+                                } else {
+                                    ComposerPopup::AddContext
+                                };
+                            }
 
-                            // Cascading Model Picker (Families + Orchestrator + Hover Effort + Hover View Usage)
-                            render_model_picker_menu(
-                                ui,
-                                p,
-                                state,
+                            // Model Picker trigger with animated vector chevron (opens UPWARD!)
+                            let model_open = state.composer_popup == ComposerPopup::Model;
+                            let model_label = resolve_model_trigger_label(
+                                &state.models,
                                 &cur_model,
                                 &cur_effort,
-                                cur_mode,
-                                &mut action,
                             );
+                            let m_resp = pill_dropdown_button(
+                                ui,
+                                p,
+                                "composer_model_pill",
+                                &model_label,
+                                model_open,
+                                "Select model and thinking effort",
+                            );
+                            model_btn_rect = Some(m_resp.rect);
+                            if m_resp.clicked() {
+                                trigger_clicked_this_frame = true;
+                                if model_open {
+                                    state.composer_popup = ComposerPopup::None;
+                                    state.model_hover_submenu = None;
+                                } else {
+                                    state.composer_popup = ComposerPopup::Model;
+                                    state.model_hover_submenu = None;
+                                }
+                            }
 
-                            // Right: Mode Picker + Circular Send/Stop button
+                            // Right side: Circular Send/Stop + Mode Picker trigger (opens UPWARD!)
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -549,73 +599,47 @@ pub fn render_composer(
                                     } else {
                                         (IconKind::SendUp, p.accent_blue, "Send message")
                                     };
-                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                                        Vec2::splat(28.0),
-                                        Sense::click(),
-                                    );
+                                    let (btn_rect, btn_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                                     ui.painter().circle_filled(btn_rect.center(), 14.0, fill);
-                                    let icon_r =
-                                        Rect::from_center_size(btn_rect.center(), Vec2::splat(14.0));
-                                    paint_icon_in_rect(ui.painter(), icon_r, icon_kind, Color32::WHITE);
+                                    let icon_r = Rect::from_center_size(
+                                        btn_rect.center(),
+                                        Vec2::splat(14.0),
+                                    );
+                                    paint_icon_in_rect(
+                                        ui.painter(),
+                                        icon_r,
+                                        icon_kind,
+                                        Color32::WHITE,
+                                    );
                                     if btn_resp.on_hover_text(tip).clicked() {
                                         action = Some(ComposerAction::SendOrStop);
                                     }
 
                                     ui.add_space(4.0);
 
-                                    // Mode Picker with descriptions & `Default` badge (matches `.rg-mode-menu`)
+                                    let mode_open = state.composer_popup == ComposerPopup::Mode;
                                     let active_mode_spec = MODE_OPTIONS
                                         .iter()
                                         .find(|m| m.value == cur_mode)
                                         .unwrap_or(&MODE_OPTIONS[0]);
-                                    egui::menu::menu_button(
+                                    let md_resp = pill_dropdown_button(
                                         ui,
-                                        RichText::new(format!("{}  v", active_mode_spec.label))
-                                            .color(p.text_secondary),
-                                        |ui| {
-                                            ui.set_min_width(250.0);
-                                            ui.label(
-                                                RichText::new("This Conversation")
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.text_muted),
-                                            );
-                                            ui.separator();
-                                            for opt in MODE_OPTIONS {
-                                                let is_sel = opt.value == cur_mode;
-                                                let is_def =
-                                                    opt.value == state.settings.default_mode;
-                                                ui.horizontal(|ui| {
-                                                    let title = if is_sel {
-                                                        RichText::new(format!("*  {}", opt.label))
-                                                            .strong()
-                                                            .color(p.accent_blue)
-                                                    } else {
-                                                        RichText::new(opt.label)
-                                                            .color(p.text_primary)
-                                                    };
-                                                    if ui.button(title).clicked() {
-                                                        action =
-                                                            Some(ComposerAction::UpdateConfig {
-                                                                model: cur_model.clone(),
-                                                                effort: cur_effort.clone(),
-                                                                mode: opt.value,
-                                                            });
-                                                        ui.close_menu();
-                                                    }
-                                                    if is_def {
-                                                        status_pill(ui, "Default", p.text_muted);
-                                                    }
-                                                });
-                                                ui.label(
-                                                    RichText::new(opt.desc)
-                                                        .small()
-                                                        .color(p.text_muted),
-                                                );
-                                                ui.add_space(3.0);
-                                            }
-                                        },
+                                        p,
+                                        "composer_mode_pill",
+                                        active_mode_spec.label,
+                                        mode_open,
+                                        "Execution & Permission Mode",
                                     );
+                                    mode_btn_rect = Some(md_resp.rect);
+                                    if md_resp.clicked() {
+                                        trigger_clicked_this_frame = true;
+                                        state.composer_popup = if mode_open {
+                                            ComposerPopup::None
+                                        } else {
+                                            ComposerPopup::Mode
+                                        };
+                                    }
                                 },
                             );
                         });
@@ -624,80 +648,245 @@ pub fn render_composer(
                 });
         });
 
-    // Floating `/` and `@` autocomplete popover in independent `Area` (NEVER steals focus from `rg_composer_input`!)
-    if let Some(pill_rect) = composer_pill_rect {
-        let draft_trim = state.draft_text.trim_start().to_string();
-        if draft_trim.starts_with('/') && !draft_trim.contains(' ') {
-            let matches: Vec<_> = SLASH_COMMANDS
-                .iter()
-                .filter(|(cmd, _)| cmd.starts_with(draft_trim.as_str()))
-                .collect();
-            if !matches.is_empty() {
-                egui::Area::new(egui::Id::new("rg_composer_popover"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(pill_rect.left(), (pill_rect.top() - 8.0).max(40.0)))
-                    .pivot(egui::Align2::LEFT_BOTTOM)
+    // Render UPWARD-opening popups strictly ABOVE their trigger buttons (never overlapping buttons!)
+    let mut popup_rects: Vec<Rect> = Vec::new();
+    match state.composer_popup {
+        ComposerPopup::AddContext => {
+            if let Some(anchor) = context_btn_rect {
+                let area_resp = Area::new(Id::new("rg_popup_add_context"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos2(anchor.left(), (anchor.top() - 8.0).max(40.0)))
+                    .pivot(Align2::LEFT_BOTTOM)
                     .show(ctx, |ui| {
                         card_frame(p).show(ui, |ui| {
-                            ui.set_max_width(pill_rect.width());
+                            ui.set_width(168.0);
                             ui.vertical(|ui| {
-                                for (cmd, desc) in matches {
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .button(RichText::new(*cmd).monospace().color(p.accent_blue))
-                                            .clicked()
-                                        {
-                                            state.draft_text = (*cmd).to_string();
-                                            action = Some(ComposerAction::SendOrStop);
-                                            *focus_composer_next = true;
-                                        }
-                                        ui.label(
-                                            RichText::new(*desc).small().color(p.text_muted),
-                                        );
-                                    });
+                                ui.label(
+                                    RichText::new("Add Context")
+                                        .small()
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.separator();
+                                if ui
+                                    .add(egui::Button::new("Files").min_size(Vec2::new(152.0, 26.0)))
+                                    .clicked()
+                                {
+                                    action = Some(ComposerAction::PickContextFile);
+                                    state.composer_popup = ComposerPopup::None;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("Folder")
+                                            .min_size(Vec2::new(152.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ComposerAction::AddProjectFolder);
+                                    state.composer_popup = ComposerPopup::None;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("@  Mentions")
+                                            .min_size(Vec2::new(152.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if !state.draft_text.is_empty()
+                                        && !state.draft_text.ends_with(' ')
+                                    {
+                                        state.draft_text.push(' ');
+                                    }
+                                    state.draft_text.push('@');
+                                    *focus_composer_next = true;
+                                    state.composer_popup = ComposerPopup::None;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("/  Actions")
+                                            .min_size(Vec2::new(152.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    state.draft_text = "/".to_string();
+                                    *focus_composer_next = true;
+                                    state.composer_popup = ComposerPopup::None;
                                 }
                             });
                         });
                     });
+                popup_rects.push(area_resp.response.rect);
             }
-        } else if let Some(at_pos) = state.draft_text.rfind('@') {
-            let tail = state.draft_text[at_pos + 1..].to_string();
-            if !tail.contains(' ') && !state.workspace_files.is_empty() {
-                let needle = tail.to_ascii_lowercase();
-                let picks: Vec<String> = state
-                    .workspace_files
+        }
+        ComposerPopup::Model => {
+            if let Some(anchor) = model_btn_rect {
+                let (main_r, sub_r) = render_upward_model_popup(
+                    ctx,
+                    p,
+                    state,
+                    anchor,
+                    &cur_model,
+                    &cur_effort,
+                    cur_mode,
+                    &mut action,
+                );
+                popup_rects.push(main_r);
+                if let Some(sr) = sub_r {
+                    popup_rects.push(sr);
+                }
+            }
+        }
+        ComposerPopup::Mode => {
+            if let Some(anchor) = mode_btn_rect {
+                let area_resp = Area::new(Id::new("rg_popup_mode"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos2(anchor.right(), (anchor.top() - 8.0).max(40.0)))
+                    .pivot(Align2::RIGHT_BOTTOM)
+                    .show(ctx, |ui| {
+                        card_frame(p).show(ui, |ui| {
+                            ui.set_width(256.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("This Conversation")
+                                        .small()
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.separator();
+                                for opt in MODE_OPTIONS {
+                                    let is_sel = opt.value == cur_mode;
+                                    let is_def = opt.value == state.settings.default_mode;
+                                    ui.horizontal(|ui| {
+                                        let lbl = if is_sel {
+                                            RichText::new(format!("*  {}", opt.label))
+                                                .strong()
+                                                .color(p.accent_blue)
+                                        } else {
+                                            RichText::new(opt.label).color(p.text_primary)
+                                        };
+                                        if ui.button(lbl).clicked() {
+                                            action = Some(ComposerAction::UpdateConfig {
+                                                model: cur_model.clone(),
+                                                effort: cur_effort.clone(),
+                                                mode: opt.value,
+                                            });
+                                            state.composer_popup = ComposerPopup::None;
+                                        }
+                                        if is_def {
+                                            status_pill(ui, "Default", p.text_muted);
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(opt.desc).small().color(p.text_muted),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                            });
+                        });
+                    });
+                popup_rects.push(area_resp.response.rect);
+            }
+        }
+        ComposerPopup::None => {}
+    }
+
+    // Close active upward popup when clicking outside all popup rects
+    if state.composer_popup != ComposerPopup::None
+        && !trigger_clicked_this_frame
+        && ctx.input(|i| i.pointer.any_click())
+    {
+        let ptr_pos = ctx.input(|i| i.pointer.interact_pos());
+        let inside_any = ptr_pos
+            .map(|pos| popup_rects.iter().any(|r| r.contains(pos)))
+            .unwrap_or(false);
+        if !inside_any {
+            state.composer_popup = ComposerPopup::None;
+            state.model_hover_submenu = None;
+        }
+    }
+
+    // Floating `/` and `@` autocomplete popover strictly above the composer pill (never steals focus!)
+    if state.composer_popup == ComposerPopup::None {
+        if let Some(pill_rect) = composer_pill_rect {
+            let draft_trim = state.draft_text.trim_start().to_string();
+            if draft_trim.starts_with('/') && !draft_trim.contains(' ') {
+                let matches: Vec<_> = SLASH_COMMANDS
                     .iter()
-                    .filter(|f| needle.is_empty() || f.to_ascii_lowercase().contains(&needle))
-                    .take(8)
-                    .cloned()
+                    .filter(|(cmd, _)| cmd.starts_with(draft_trim.as_str()))
                     .collect();
-                if !picks.is_empty() {
-                    egui::Area::new(egui::Id::new("rg_composer_popover"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(egui::pos2(
-                            pill_rect.left(),
-                            (pill_rect.top() - 8.0).max(40.0),
-                        ))
-                        .pivot(egui::Align2::LEFT_BOTTOM)
+                if !matches.is_empty() {
+                    Area::new(Id::new("rg_composer_popover"))
+                        .order(Order::Foreground)
+                        .fixed_pos(pos2(pill_rect.left(), (pill_rect.top() - 8.0).max(40.0)))
+                        .pivot(Align2::LEFT_BOTTOM)
                         .show(ctx, |ui| {
                             card_frame(p).show(ui, |ui| {
                                 ui.set_max_width(pill_rect.width());
                                 ui.vertical(|ui| {
-                                    for file in picks {
-                                        if ui
-                                            .button(RichText::new(format!("@{file}")).monospace())
-                                            .clicked()
-                                        {
-                                            state.draft_text.truncate(at_pos);
-                                            state.draft_text.push('@');
-                                            state.draft_text.push_str(&file);
-                                            state.draft_text.push(' ');
-                                            *focus_composer_next = true;
-                                        }
+                                    for (cmd, desc) in matches {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(
+                                                    RichText::new(*cmd)
+                                                        .monospace()
+                                                        .color(p.accent_blue),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.draft_text = (*cmd).to_string();
+                                                action = Some(ComposerAction::SendOrStop);
+                                                *focus_composer_next = true;
+                                            }
+                                            ui.label(
+                                                RichText::new(*desc).small().color(p.text_muted),
+                                            );
+                                        });
                                     }
                                 });
                             });
                         });
+                }
+            } else if let Some(at_pos) = state.draft_text.rfind('@') {
+                let tail = state.draft_text[at_pos + 1..].to_string();
+                if !tail.contains(' ') && !state.workspace_files.is_empty() {
+                    let needle = tail.to_ascii_lowercase();
+                    let picks: Vec<String> = state
+                        .workspace_files
+                        .iter()
+                        .filter(|f| needle.is_empty() || f.to_ascii_lowercase().contains(&needle))
+                        .take(8)
+                        .cloned()
+                        .collect();
+                    if !picks.is_empty() {
+                        Area::new(Id::new("rg_composer_popover"))
+                            .order(Order::Foreground)
+                            .fixed_pos(pos2(
+                                pill_rect.left(),
+                                (pill_rect.top() - 8.0).max(40.0),
+                            ))
+                            .pivot(Align2::LEFT_BOTTOM)
+                            .show(ctx, |ui| {
+                                card_frame(p).show(ui, |ui| {
+                                    ui.set_max_width(pill_rect.width());
+                                    ui.vertical(|ui| {
+                                        for file in picks {
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!("@{file}")).monospace(),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.draft_text.truncate(at_pos);
+                                                state.draft_text.push('@');
+                                                state.draft_text.push_str(&file);
+                                                state.draft_text.push(' ');
+                                                *focus_composer_next = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                    }
                 }
             }
         }
@@ -706,15 +895,41 @@ pub fn render_composer(
     action
 }
 
-fn render_model_picker_menu(
-    ui: &mut Ui,
+fn resolve_model_trigger_label(
+    models: &[ModelEntry],
+    current_model: &str,
+    current_effort: &str,
+) -> String {
+    if let Some(entry) = models.iter().find(|m| m.id == current_model) {
+        if is_orchestrator_family(&entry.family_label) {
+            return format!("Orchestrator  {}", format_orchestrator_variant(entry));
+        }
+        let eff = format_effort_label(entry.effort.as_deref().or(Some(current_effort)));
+        if eff.is_empty() {
+            entry.family_label.clone()
+        } else {
+            format!("{}  {}", entry.family_label, eff)
+        }
+    } else {
+        format!(
+            "{}  {}",
+            current_model,
+            format_effort_label(Some(current_effort))
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_upward_model_popup(
+    ctx: &egui::Context,
     p: Palette,
-    state: &NativeAppState,
+    state: &mut NativeAppState,
+    anchor: Rect,
     current_model: &str,
     current_effort: &str,
     current_mode: ExecutionMode,
     action: &mut Option<ComposerAction>,
-) {
+) -> (Rect, Option<Rect>) {
     let raw_groups = group_models_by_family(&state.models, current_model);
     let mut orchestrator_entries: Vec<ModelEntry> = Vec::new();
     let mut non_orch_groups: Vec<ModelGroup> = Vec::new();
@@ -727,146 +942,244 @@ fn render_model_picker_menu(
     }
 
     let selected_orch = orchestrator_entries.iter().find(|e| e.id == current_model);
-    let trigger_label = if let Some(orch) = selected_orch {
-        format!("Orchestrator  {}  v", format_orchestrator_variant(orch))
-    } else if let Some(entry) = state.models.iter().find(|m| m.id == current_model) {
-        let eff = format_effort_label(entry.effort.as_deref().or(Some(current_effort)));
-        if eff.is_empty() {
-            format!("{}  v", entry.family_label)
-        } else {
-            format!("{}  {}  v", entry.family_label, eff)
-        }
-    } else {
-        format!(
-            "{}  {}  v",
-            current_model,
-            format_effort_label(Some(current_effort))
-        )
-    };
 
-    egui::menu::menu_button(ui, RichText::new(trigger_label).color(p.text_primary), |ui| {
-        ui.set_min_width(228.0);
-        ui.label(RichText::new("Model").small().strong().color(p.text_muted));
-        ui.separator();
-
-        for group in &non_orch_groups {
-            let is_family_active = group.entries.iter().any(|e| e.id == current_model);
-            let has_submenu = group.entries.len() > 1;
-            if has_submenu {
-                let fam_text = if is_family_active {
-                    RichText::new(format!("*  {}", group.family_label))
-                        .strong()
-                        .color(p.accent_blue)
-                } else {
-                    RichText::new(&group.family_label).color(p.text_primary)
-                };
-                ui.menu_button(fam_text, |ui| {
-                    ui.set_min_width(152.0);
-                    ui.label(
-                        RichText::new("Thinking effort")
-                            .small()
-                            .strong()
-                            .color(p.text_muted),
-                    );
+    let main_area = Area::new(Id::new("rg_popup_model_main"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(anchor.left(), (anchor.top() - 8.0).max(40.0)))
+        .pivot(Align2::LEFT_BOTTOM)
+        .show(ctx, |ui| {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(230.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Model").small().strong().color(p.text_muted));
                     ui.separator();
-                    for entry in &group.entries {
-                        let eff_raw = entry.effort.as_deref().unwrap_or("high");
-                        let eff_label = format_effort_label(Some(eff_raw));
-                        let is_exact = entry.id == current_model;
-                        let lbl = if is_exact {
-                            RichText::new(format!("*  {eff_label}"))
+
+                    for group in &non_orch_groups {
+                        let is_fam_active = group.entries.iter().any(|e| e.id == current_model);
+                        let has_sub = group.entries.len() > 1;
+                        let is_exp =
+                            has_sub && state.model_hover_submenu.as_deref() == Some(&group.family_label);
+
+                        let lbl = if is_fam_active {
+                            RichText::new(format!("*  {}", group.family_label))
                                 .strong()
                                 .color(p.accent_blue)
                         } else {
-                            RichText::new(eff_label).color(p.text_primary)
+                            RichText::new(&group.family_label).color(p.text_primary)
                         };
-                        if ui.button(lbl).clicked() {
-                            *action = Some(ComposerAction::UpdateConfig {
-                                model: entry.id.clone(),
-                                effort: eff_raw.to_string(),
-                                mode: current_mode,
-                            });
-                            ui.close_menu();
+                        let btn = egui::Button::new(lbl)
+                            .fill(if is_exp { p.bg_pill_hover } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(214.0, 26.0));
+                        let resp = ui.add(btn);
+                        if has_sub {
+                            let chev_r = Rect::from_center_size(
+                                pos2(resp.rect.right() - 10.0, resp.rect.center().y),
+                                Vec2::splat(10.0),
+                            );
+                            paint_icon_in_rect(
+                                ui.painter(),
+                                chev_r,
+                                IconKind::ChevronRight,
+                                p.text_muted,
+                            );
+                            if resp.hovered() || resp.clicked() {
+                                state.model_hover_submenu = Some(group.family_label.clone());
+                            }
+                        } else if resp.clicked() {
+                            if let Some(single) = group.entries.first() {
+                                *action = Some(ComposerAction::UpdateConfig {
+                                    model: single.id.clone(),
+                                    effort: single
+                                        .effort
+                                        .clone()
+                                        .unwrap_or_else(|| current_effort.to_string()),
+                                    mode: current_mode,
+                                });
+                                state.composer_popup = ComposerPopup::None;
+                                state.model_hover_submenu = None;
+                            }
                         }
                     }
-                });
-            } else if let Some(single) = group.entries.first() {
-                let is_exact = single.id == current_model;
-                let lbl = if is_exact {
-                    RichText::new(format!("*  {}", single.display_name))
-                        .strong()
-                        .color(p.accent_blue)
-                } else {
-                    RichText::new(&single.display_name).color(p.text_primary)
-                };
-                if ui.button(lbl).clicked() {
-                    *action = Some(ComposerAction::UpdateConfig {
-                        model: single.id.clone(),
-                        effort: single
-                            .effort
-                            .clone()
-                            .unwrap_or_else(|| current_effort.to_string()),
-                        mode: current_mode,
-                    });
-                    ui.close_menu();
-                }
-            }
-        }
 
-        // Orchestrator grouped submenu (1:1 with `ORCHESTRATOR_SUBMENU_KEY`)
-        if !orchestrator_entries.is_empty() {
-            let is_orch_active = selected_orch.is_some();
-            let orch_lbl = if is_orch_active {
-                RichText::new("*  Orchestrator")
-                    .strong()
-                    .color(p.accent_blue)
-            } else {
-                RichText::new("Orchestrator").color(p.text_primary)
-            };
-            ui.menu_button(orch_lbl, |ui| {
-                ui.set_min_width(160.0);
-                ui.label(
-                    RichText::new("Orchestrator")
-                        .small()
-                        .strong()
-                        .color(p.text_muted),
-                );
-                ui.separator();
-                for entry in &orchestrator_entries {
-                    let is_exact = entry.id == current_model;
-                    let variant = format_orchestrator_variant(entry);
-                    let lbl = if is_exact {
-                        RichText::new(format!("*  {variant}"))
-                            .strong()
-                            .color(p.accent_blue)
-                    } else {
-                        RichText::new(variant).color(p.text_primary)
-                    };
-                    if ui.button(lbl).clicked() {
-                        *action = Some(ComposerAction::UpdateConfig {
-                            model: entry.id.clone(),
-                            effort: entry
-                                .effort
-                                .clone()
-                                .unwrap_or_else(|| current_effort.to_string()),
-                            mode: current_mode,
-                        });
-                        ui.close_menu();
+                    if !orchestrator_entries.is_empty() {
+                        let is_exp = state.model_hover_submenu.as_deref() == Some(ORCH_KEY);
+                        let lbl = if selected_orch.is_some() {
+                            RichText::new("*  Orchestrator")
+                                .strong()
+                                .color(p.accent_blue)
+                        } else {
+                            RichText::new("Orchestrator").color(p.text_primary)
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(lbl)
+                                .fill(if is_exp {
+                                    p.bg_pill_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(214.0, 26.0)),
+                        );
+                        let chev_r = Rect::from_center_size(
+                            pos2(resp.rect.right() - 10.0, resp.rect.center().y),
+                            Vec2::splat(10.0),
+                        );
+                        paint_icon_in_rect(
+                            ui.painter(),
+                            chev_r,
+                            IconKind::ChevronRight,
+                            p.text_muted,
+                        );
+                        if resp.hovered() || resp.clicked() {
+                            state.model_hover_submenu = Some(ORCH_KEY.to_string());
+                        }
                     }
-                }
+
+                    ui.separator();
+
+                    let usage_exp = state.model_hover_submenu.as_deref() == Some(USAGE_KEY);
+                    let u_resp = ui.add(
+                        egui::Button::new(RichText::new("View Usage").color(p.text_secondary))
+                            .fill(if usage_exp {
+                                p.bg_pill_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(214.0, 26.0)),
+                    );
+                    let chev_r = Rect::from_center_size(
+                        pos2(u_resp.rect.right() - 10.0, u_resp.rect.center().y),
+                        Vec2::splat(10.0),
+                    );
+                    paint_icon_in_rect(
+                        ui.painter(),
+                        chev_r,
+                        IconKind::ChevronRight,
+                        p.text_muted,
+                    );
+                    if u_resp.hovered() {
+                        state.model_hover_submenu = Some(USAGE_KEY.to_string());
+                    }
+                    if u_resp.clicked() {
+                        *action = Some(ComposerAction::OpenUsageView);
+                        state.composer_popup = ComposerPopup::None;
+                        state.model_hover_submenu = None;
+                    }
+                });
             });
-        }
-
-        ui.separator();
-
-        // View Usage row with hover Quota Ring Card (1:1 with `USAGE_SUBMENU_KEY`)
-        ui.menu_button(RichText::new("View Usage").color(p.text_secondary), |ui| {
-            render_usage_hover_submenu(ui, p, state.usage_snapshot.as_ref());
-            ui.separator();
-            if ui.button("Open Full Analytics  >").clicked() {
-                *action = Some(ComposerAction::OpenUsageView);
-                ui.close_menu();
-            }
         });
-    });
+
+    let main_rect = main_area.response.rect;
+    let mut sub_rect: Option<Rect> = None;
+
+    if let Some(sub_key) = state.model_hover_submenu.clone() {
+        let sub_pos = pos2(main_rect.right() + 6.0, main_rect.bottom());
+        if sub_key == USAGE_KEY {
+            let sr = Area::new(Id::new("rg_popup_model_sub"))
+                .order(Order::Foreground)
+                .fixed_pos(sub_pos)
+                .pivot(Align2::LEFT_BOTTOM)
+                .show(ctx, |ui| {
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_width(236.0);
+                        render_usage_card_body(ui, p, state.usage_snapshot.as_ref());
+                    });
+                });
+            sub_rect = Some(sr.response.rect);
+        } else if sub_key == ORCH_KEY {
+            let sr = Area::new(Id::new("rg_popup_model_sub"))
+                .order(Order::Foreground)
+                .fixed_pos(sub_pos)
+                .pivot(Align2::LEFT_BOTTOM)
+                .show(ctx, |ui| {
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_width(172.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Orchestrator")
+                                    .small()
+                                    .strong()
+                                    .color(p.text_muted),
+                            );
+                            ui.separator();
+                            for entry in &orchestrator_entries {
+                                let is_exact = entry.id == current_model;
+                                let variant = format_orchestrator_variant(entry);
+                                let lbl = if is_exact {
+                                    RichText::new(format!("*  {variant}"))
+                                        .strong()
+                                        .color(p.accent_blue)
+                                } else {
+                                    RichText::new(variant).color(p.text_primary)
+                                };
+                                if ui
+                                    .add(egui::Button::new(lbl).min_size(Vec2::new(156.0, 26.0)))
+                                    .clicked()
+                                {
+                                    *action = Some(ComposerAction::UpdateConfig {
+                                        model: entry.id.clone(),
+                                        effort: entry
+                                            .effort
+                                            .clone()
+                                            .unwrap_or_else(|| current_effort.to_string()),
+                                        mode: current_mode,
+                                    });
+                                    state.composer_popup = ComposerPopup::None;
+                                    state.model_hover_submenu = None;
+                                }
+                            }
+                        });
+                    });
+                });
+            sub_rect = Some(sr.response.rect);
+        } else if let Some(grp) = non_orch_groups.iter().find(|g| g.family_label == sub_key) {
+            let sr = Area::new(Id::new("rg_popup_model_sub"))
+                .order(Order::Foreground)
+                .fixed_pos(sub_pos)
+                .pivot(Align2::LEFT_BOTTOM)
+                .show(ctx, |ui| {
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_width(164.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Thinking effort")
+                                    .small()
+                                    .strong()
+                                    .color(p.text_muted),
+                            );
+                            ui.separator();
+                            for entry in &grp.entries {
+                                let eff_raw = entry.effort.as_deref().unwrap_or("high");
+                                let eff_label = format_effort_label(Some(eff_raw));
+                                let is_exact = entry.id == current_model;
+                                let lbl = if is_exact {
+                                    RichText::new(format!("*  {eff_label}"))
+                                        .strong()
+                                        .color(p.accent_blue)
+                                } else {
+                                    RichText::new(eff_label).color(p.text_primary)
+                                };
+                                if ui
+                                    .add(egui::Button::new(lbl).min_size(Vec2::new(148.0, 26.0)))
+                                    .clicked()
+                                {
+                                    *action = Some(ComposerAction::UpdateConfig {
+                                        model: entry.id.clone(),
+                                        effort: eff_raw.to_string(),
+                                        mode: current_mode,
+                                    });
+                                    state.composer_popup = ComposerPopup::None;
+                                    state.model_hover_submenu = None;
+                                }
+                            }
+                        });
+                    });
+                });
+            sub_rect = Some(sr.response.rect);
+        }
+    }
+
+    (main_rect, sub_rect)
 }

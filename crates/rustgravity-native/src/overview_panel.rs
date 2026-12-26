@@ -1,5 +1,5 @@
 use crate::state::{format_relative_age, NativeAppState, RightPanelTab};
-use crate::theme::{card_frame, mini_icon_button, status_pill, IconKind};
+use crate::theme::{card_frame, icon_button, mini_icon_button, status_pill, IconKind};
 use egui::{Align2, Area, Id, Order, RichText, Ui};
 use rustgravity_core::models::{StepKind, StepStatus, Transcript};
 
@@ -30,10 +30,10 @@ pub fn format_transcript_markdown(title: &str, transcript: &Transcript) -> Strin
     out
 }
 
-/// 1:1 Rust translation of `renderConvMoreMenuHtml` (`⋮` dropdown in `src/ui/overview_panel.ts`).
+/// 1:1 Rust translation of `renderConvMoreMenuHtml` with crisp symmetrical vertical 3-dots icon.
 pub fn render_conv_more_menu(
     ui: &mut Ui,
-    state: &NativeAppState,
+    state: &mut NativeAppState,
 ) -> Option<OverviewAction> {
     let p = state.palette;
     let active_conv = state.active_conversation();
@@ -51,67 +51,119 @@ pub fn render_conv_more_menu(
 
     let mut action: Option<OverviewAction> = None;
 
-    egui::menu::menu_button(
+    let btn_resp = icon_button(
         ui,
-        RichText::new("...").strong().color(p.text_secondary),
-        |ui| {
-            ui.set_min_width(210.0);
-            if ui
-                .add_enabled(has_conv, egui::Button::new("Rename"))
-                .clicked()
-            {
-                action = Some(OverviewAction::RenameActive);
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(has_conv, egui::Button::new(pinned_label))
-                .clicked()
-            {
-                action = Some(OverviewAction::TogglePinActive);
-                ui.close_menu();
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Remote Control").clicked() {
-                    action = Some(OverviewAction::ToggleRemoteSettings);
-                    ui.close_menu();
-                }
-                status_pill(
-                    ui,
-                    if remote_on { "ON" } else { "OFF" },
-                    if remote_on { p.accent_green } else { p.text_muted },
-                );
-            });
-            if ui.button("Plugins & Skills  >").clicked() {
-                action = Some(OverviewAction::OpenPluginsSettings);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(has_conv, egui::Button::new("Copy Transcript"))
-                .clicked()
-            {
-                action = Some(OverviewAction::CopyTranscriptMarkdown);
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(has_conv, egui::Button::new("Copy Conversation ID"))
-                .clicked()
-            {
-                action = Some(OverviewAction::CopyConversationId);
-                ui.close_menu();
-            }
-            if has_conv {
-                ui.separator();
-                if ui
-                    .button(RichText::new("Delete Conversation").color(p.accent_red))
-                    .clicked()
-                {
-                    action = Some(OverviewAction::DeleteActive);
-                    ui.close_menu();
-                }
-            }
-        },
+        p,
+        IconKind::MoreVertical,
+        state.conv_menu_open,
+        "Conversation menu",
     );
+    if btn_resp.clicked() {
+        state.conv_menu_open = !state.conv_menu_open;
+    }
+
+    if state.conv_menu_open {
+        let menu_pos = egui::pos2(btn_resp.rect.right(), btn_resp.rect.bottom() + 4.0);
+        let area_resp = Area::new(Id::new("rg_conv_more_popup"))
+            .order(Order::Foreground)
+            .fixed_pos(menu_pos)
+            .pivot(Align2::RIGHT_TOP)
+            .show(ui.ctx(), |ui| {
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(210.0);
+                    ui.vertical(|ui| {
+                        if ui
+                            .add_enabled(
+                                has_conv,
+                                egui::Button::new("Rename").min_size(egui::vec2(190.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(OverviewAction::RenameActive);
+                            state.conv_menu_open = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_conv,
+                                egui::Button::new(pinned_label).min_size(egui::vec2(190.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(OverviewAction::TogglePinActive);
+                            state.conv_menu_open = false;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Remote Control").clicked() {
+                                action = Some(OverviewAction::ToggleRemoteSettings);
+                                state.conv_menu_open = false;
+                            }
+                            status_pill(
+                                ui,
+                                if remote_on { "ON" } else { "OFF" },
+                                if remote_on { p.accent_green } else { p.text_muted },
+                            );
+                        });
+                        if ui
+                            .add(
+                                egui::Button::new("Plugins & Skills  >")
+                                    .min_size(egui::vec2(190.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(OverviewAction::OpenPluginsSettings);
+                            state.conv_menu_open = false;
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                has_conv,
+                                egui::Button::new("Copy Transcript")
+                                    .min_size(egui::vec2(190.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(OverviewAction::CopyTranscriptMarkdown);
+                            state.conv_menu_open = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_conv,
+                                egui::Button::new("Copy Conversation ID")
+                                    .min_size(egui::vec2(190.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(OverviewAction::CopyConversationId);
+                            state.conv_menu_open = false;
+                        }
+                        if has_conv {
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Delete Conversation").color(p.accent_red),
+                                    )
+                                    .min_size(egui::vec2(190.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(OverviewAction::DeleteActive);
+                                state.conv_menu_open = false;
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Close on click outside
+        if ui.input(|i| i.pointer.any_click())
+            && !btn_resp.hovered()
+            && !area_resp.response.hovered()
+            && !ui.rect_contains_pointer(area_resp.response.rect)
+        {
+            state.conv_menu_open = false;
+        }
+    }
 
     action
 }
