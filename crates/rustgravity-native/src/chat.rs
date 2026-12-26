@@ -113,63 +113,96 @@ fn render_wrapped_gfm_table(
     col_count: usize,
     max_w: f32,
 ) {
-    let table_inner_w = (max_w - 20.0).max(160.0);
-    let gap = 8.0;
-    let total_gaps = gap * (col_count.saturating_sub(1) as f32);
-    let col_w = ((table_inner_w - total_gaps) / (col_count as f32)).max(48.0);
+    let table_inner_w = (max_w - 4.0).max(180.0);
+    let cell_pad_x = 10.0;
+    let cell_pad_y = 6.0;
 
-    egui::Frame::none()
+    // Compute proportional column widths based on content length (clamped so every column stays readable)
+    let mut weights = vec![6usize; col_count];
+    for c in 0..col_count {
+        let mut max_len = headers.get(c).map(|s| s.chars().count()).unwrap_or(4);
+        for row in rows {
+            if let Some(cell) = row.get(c) {
+                max_len = max_len.max(cell.chars().count());
+            }
+        }
+        weights[c] = max_len.clamp(6, 48);
+    }
+    let total_weight: f32 = weights.iter().sum::<usize>().max(1) as f32;
+    let col_widths: Vec<f32> = weights
+        .iter()
+        .map(|&w| ((w as f32 / total_weight) * table_inner_w).max(56.0))
+        .collect();
+    let sum_w: f32 = col_widths.iter().sum::<f32>().max(1.0);
+    let col_widths: Vec<f32> = col_widths
+        .into_iter()
+        .map(|w| w * (table_inner_w / sum_w))
+        .collect();
+
+    let table_frame_resp = egui::Frame::none()
         .fill(p.bg_elevated)
         .stroke(Stroke::new(1.0, p.border_card))
         .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
+            ui.set_min_width(table_inner_w);
             ui.set_max_width(table_inner_w);
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
 
-            // Header row
+            // Header row (full table width, fixed per-column widths)
             egui::Frame::none()
                 .fill(p.bg_pill)
-                .rounding(Rounding::same(5.0))
-                .inner_margin(Margin::symmetric(4.0, 5.0))
+                .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
+                    ui.set_min_width(table_inner_w);
+                    ui.set_max_width(table_inner_w);
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for c_idx in 0..col_count {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        for (c_idx, &cw) in col_widths.iter().enumerate() {
                             let h_text = headers.get(c_idx).map(|s| s.as_str()).unwrap_or("");
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, 0.0),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.set_max_width(col_w);
+                            let inner_cw = (cw - cell_pad_x * 2.0).max(24.0);
+                            egui::Frame::none()
+                                .inner_margin(Margin::symmetric(cell_pad_x, cell_pad_y))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_cw);
+                                    ui.set_max_width(inner_cw);
                                     ui.add(
                                         Label::new(
                                             RichText::new(h_text).strong().color(p.text_primary),
                                         )
                                         .wrap(),
                                     );
-                                },
-                            );
+                                });
                         }
                     });
                 });
 
+            // Header bottom border
+            let (sep_rect, _) =
+                ui.allocate_exact_size(egui::vec2(table_inner_w, 1.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(sep_rect, 0.0, p.border_composer);
+
             // Data rows
             for (r_idx, row) in rows.iter().enumerate() {
                 if r_idx > 0 {
-                    ui.separator();
-                } else {
-                    ui.add_space(4.0);
+                    let (r_sep, _) = ui.allocate_exact_size(
+                        egui::vec2(table_inner_w, 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(r_sep, 0.0, p.border_subtle);
                 }
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for c_idx in 0..col_count {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    for (c_idx, &cw) in col_widths.iter().enumerate() {
                         let cell = row.get(c_idx).map(|s| s.as_str()).unwrap_or("");
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(col_w, 0.0),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.set_max_width(col_w);
+                        let inner_cw = (cw - cell_pad_x * 2.0).max(24.0);
+                        egui::Frame::none()
+                            .inner_margin(Margin::symmetric(cell_pad_x, cell_pad_y))
+                            .show(ui, |ui| {
+                                ui.set_min_width(inner_cw);
+                                ui.set_max_width(inner_cw);
                                 ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
                                 if cell.contains("**") || cell.contains('`') || cell.contains('[') {
                                     CommonMarkViewer::new().show(ui, md_cache, cell);
@@ -179,12 +212,25 @@ fn render_wrapped_gfm_table(
                                             .wrap(),
                                     );
                                 }
-                            },
-                        );
+                            });
                     }
                 });
             }
         });
+
+    // Draw crisp 1px vertical column dividers spanning the full table height
+    let tbl_rect = table_frame_resp.response.rect;
+    let mut x = tbl_rect.left();
+    for &cw in col_widths.iter().take(col_count.saturating_sub(1)) {
+        x += cw;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, tbl_rect.top() + 1.0),
+                egui::pos2(x, tbl_rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.0, p.border_subtle),
+        );
+    }
 }
 
 /// 1:1 Rust translation of `src/ui/chat.ts` + `.rg-canvas-header` + `.rg-chat-column` (`780px`).
