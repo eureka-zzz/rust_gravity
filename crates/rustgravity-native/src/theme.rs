@@ -482,9 +482,15 @@ pub fn install_system_fonts(ctx: &egui::Context, font_family: &str) {
     }
 
     if let Some(bytes) = mono_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        let mut mono_data = FontData::from_owned(bytes);
+        // Align Consolas/monospace baseline downward to sit flush with Segoe UI / Inter proportional text
+        mono_data.tweak = egui::FontTweak {
+            y_offset_factor: 0.14,
+            ..Default::default()
+        };
         fonts
             .font_data
-            .insert("rg_ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            .insert("rg_ui_mono".to_owned(), Arc::new(mono_data));
         fonts
             .families
             .entry(FontFamily::Monospace)
