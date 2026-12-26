@@ -1,21 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod model_picker;
+mod chat;
+mod composer;
+mod overview_panel;
 mod right_panel;
 mod settings_modal;
+mod sidebar;
 mod state;
 mod theme;
 
-use crate::model_picker::render_cascading_model_picker;
+use crate::chat::{render_chat_area, ChatAction};
+use crate::composer::{render_composer, ComposerAction};
+use crate::overview_panel::{format_transcript_markdown, render_floating_overview, OverviewAction};
 use crate::right_panel::{render_right_panel, RightPanelAction};
 use crate::settings_modal::{render_settings_modal, SettingsAction};
-use crate::state::{format_relative_age, BgResult, NativeAppState, RightPanelTab, SettingsTab};
-use crate::theme::{
-    apply_theme, card_frame, composer_pill_frame, install_system_fonts, play_native_chime,
-    status_pill, user_bubble_frame,
-};
-use egui::{Color32, Key, RichText, ScrollArea};
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use crate::sidebar::{render_sidebar, SidebarAction};
+use crate::state::{BgResult, NativeAppState, RightPanelTab, SettingsTab};
+use crate::theme::{apply_theme, install_system_fonts, play_native_chime, status_pill};
+use egui::{Key, Margin, RichText, Stroke};
+use egui_commonmark::CommonMarkCache;
 use rustgravity_core::agy_cli::{
     check_agy_health_fast, check_agy_health_with_cache, enrich_health_from_profile_cache,
     fetch_models, fetch_usage_snapshot, load_cached_or_fallback_models, load_cached_usage,
@@ -28,8 +31,7 @@ use rustgravity_core::antigravity_sync::{
     scan_customizations, set_plugin_enabled_in_config, sync_local_antigravity_state,
 };
 use rustgravity_core::models::{
-    ExecutionMode, FrontendStreamEvent, QueueMode, SendKey, StepKind, StepStatus, Transcript,
-    TurnRecord,
+    ExecutionMode, FrontendStreamEvent, QueueMode, Transcript, TurnRecord,
 };
 use rustgravity_core::session::SessionManager;
 use rustgravity_core::storage::{now_ms, resolve_default_data_dir, Storage};
@@ -39,12 +41,6 @@ use rustgravity_core::workspace::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-
-const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/clear", "Start a fresh conversation in the current project"),
-    ("/usage", "Open Models & Token Analytics view"),
-    ("/quota", "Open Server Quota & Token Analytics view"),
-];
 
 struct RustGravityNativeApp {
     rt: Arc<tokio::runtime::Runtime>,
@@ -147,13 +143,48 @@ impl RustGravityNativeApp {
             }
         }
         app.load_workspace_files_async();
-
         app
     }
 
     fn send_bg(&self, msg: BgResult) {
         let _ = self.bg_tx.send(msg);
         self.egui_ctx.request_repaint();
+    }
+
+    fn spawn_pick_project_folder(&self) {
+        let bg_tx = self.bg_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .pick_folder()
+                .map(|path| path.to_string_lossy().to_string());
+            let _ = bg_tx.send(BgResult::PickedProjectFolder(picked));
+            repaint.request_repaint();
+        });
+    }
+
+    fn spawn_pick_context_file(&self) {
+        let start_dir = self.resolve_project_root(self.state.effective_project_id().as_deref());
+        let bg_tx = self.bg_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(dir) = start_dir.as_ref() {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            let picked = dialog.pick_file().map(|p| {
+                if let Some(root) = start_dir.as_ref() {
+                    if let Ok(rel) = p.strip_prefix(root) {
+                        return rel.to_string_lossy().replace('\\', "/");
+                    }
+                }
+                p.to_string_lossy().replace('\\', "/")
+            });
+            let _ = bg_tx.send(BgResult::PickedContextFile(picked));
+            repaint.request_repaint();
+        });
     }
 
     fn spawn_initial_hydration(&self) {
@@ -218,9 +249,10 @@ impl RustGravityNativeApp {
             let _ = bg_tx.send(BgResult::UsageSnapshot(usage));
             ctx.request_repaint();
 
-            if let Ok(analytics) =
-                tokio::task::spawn_blocking(|| compute_local_token_analytics(&discover_gemini_dirs()))
-                    .await
+            if let Ok(analytics) = tokio::task::spawn_blocking(|| {
+                compute_local_token_analytics(&discover_gemini_dirs())
+            })
+            .await
             {
                 let _ = bg_tx.send(BgResult::TokenAnalytics(analytics));
                 ctx.request_repaint();
@@ -232,9 +264,10 @@ impl RustGravityNativeApp {
         let bg_tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Ok(snap) =
-                tokio::task::spawn_blocking(move || scan_customizations(&discover_gemini_dirs(), force))
-                    .await
+            if let Ok(snap) = tokio::task::spawn_blocking(move || {
+                scan_customizations(&discover_gemini_dirs(), force)
+            })
+            .await
             {
                 let _ = bg_tx.send(BgResult::Customizations(snap));
                 ctx.request_repaint();
@@ -422,6 +455,7 @@ impl RustGravityNativeApp {
             .and_then(|c| c.project_id.clone());
         self.state.active_conv_id = Some(conv_id.clone());
         self.state.active_project_id = proj_id;
+        self.state.overview_open = false;
         self.state.selected_file_preview = None;
         self.state.file_preview_error = None;
         self.state.selected_artifact_preview = None;
@@ -450,6 +484,7 @@ impl RustGravityNativeApp {
                 self.state.sort_all_latest_first();
                 self.state.active_conv_id = Some(lid.clone());
                 self.state.active_project_id = project_id;
+                self.state.overview_open = false;
                 self.state.insert_transcript(
                     lid.clone(),
                     Transcript {
@@ -469,6 +504,41 @@ impl RustGravityNativeApp {
             Err(e) => {
                 self.state.status_banner = Some(e);
                 None
+            }
+        }
+    }
+
+    fn delete_conversation(&mut self, cid: String) {
+        let sessions = self.sessions.clone();
+        let cid_clone = cid.clone();
+        self.rt.spawn(async move {
+            let _ = sessions.stop_active(&cid_clone).await;
+        });
+        let _ = self.storage.delete_conversation(&cid);
+        self.state.conversations.retain(|c| c.local_id != cid);
+        self.state.transcripts.remove(&cid);
+        if self.state.active_conv_id.as_deref() == Some(cid.as_str()) {
+            let next_id = self.state.conversations.first().map(|c| c.local_id.clone());
+            if let Some(nid) = next_id {
+                self.select_conversation(nid);
+            } else {
+                self.state.active_conv_id = None;
+            }
+        }
+    }
+
+    fn toggle_pin_conversation(&mut self, cid: String) {
+        if let Ok(Some(mut meta)) = self.storage.get_conversation(&cid) {
+            meta.pinned = !meta.pinned;
+            if let Ok(updated) = self.storage.update_conversation(meta) {
+                if let Some(slot) = self
+                    .state
+                    .conversations
+                    .iter_mut()
+                    .find(|c| c.local_id == cid)
+                {
+                    *slot = updated;
+                }
             }
         }
     }
@@ -528,8 +598,6 @@ impl RustGravityNativeApp {
         if trimmed.is_empty() {
             return;
         }
-
-        // Slash commands
         if trimmed == "/clear" {
             self.state.draft_text.clear();
             self.create_conversation_for_project(self.state.active_project_id.clone());
@@ -544,7 +612,6 @@ impl RustGravityNativeApp {
         }
 
         self.state.draft_text.clear();
-
         let Some(conv_id) = self.state.active_conv_id.clone().or_else(|| {
             self.create_conversation_for_project(self.state.active_project_id.clone())
         }) else {
@@ -563,6 +630,13 @@ impl RustGravityNativeApp {
         self.dispatch_prompt(conv_id, trimmed, None);
     }
 
+    fn open_right_panel_tab(&mut self, tab: RightPanelTab) {
+        self.state.right_panel_open = true;
+        self.state.overview_open = false;
+        self.state.right_panel_tab = tab;
+        self.refresh_active_right_tab();
+    }
+
     fn refresh_active_right_tab(&mut self) {
         match self.state.right_panel_tab {
             RightPanelTab::Review => {
@@ -574,6 +648,65 @@ impl RustGravityNativeApp {
             RightPanelTab::Tasks | RightPanelTab::Artifacts => {
                 if let Some(cid) = self.state.active_conv_id.clone() {
                     self.load_overview_async(cid);
+                }
+            }
+        }
+    }
+
+    fn handle_overview_action(&mut self, act: OverviewAction, ctx: &egui::Context) {
+        match act {
+            OverviewAction::CloseOverview => {
+                self.state.overview_open = false;
+            }
+            OverviewAction::OpenRightTab(tab) => {
+                self.open_right_panel_tab(tab);
+            }
+            OverviewAction::OpenArtifact(filename) => {
+                self.open_right_panel_tab(RightPanelTab::Artifacts);
+                self.load_artifact_preview_async(filename);
+            }
+            OverviewAction::OpenPluginsSettings => {
+                self.state.overview_open = false;
+                self.state.settings_open = true;
+                self.state.settings_tab = SettingsTab::Customizations;
+                if self.state.customizations.is_none() {
+                    self.refresh_customizations_async(false);
+                }
+            }
+            OverviewAction::RenameActive => {
+                if let Some(conv) = self.state.active_conversation().cloned() {
+                    self.state.renaming_conv_id = Some(conv.local_id);
+                    self.state.rename_draft = conv.title;
+                }
+            }
+            OverviewAction::TogglePinActive => {
+                if let Some(cid) = self.state.active_conv_id.clone() {
+                    self.toggle_pin_conversation(cid);
+                }
+            }
+            OverviewAction::ToggleRemoteSettings => {
+                self.state.settings_open = true;
+                self.state.settings_tab = SettingsTab::Account;
+            }
+            OverviewAction::CopyTranscriptMarkdown => {
+                if let Some(conv) = self.state.active_conversation().cloned() {
+                    if let Some(t) = self.state.transcripts.get(&conv.local_id) {
+                        ctx.copy_text(format_transcript_markdown(&conv.title, t));
+                    }
+                }
+            }
+            OverviewAction::CopyConversationId => {
+                if let Some(conv) = self.state.active_conversation() {
+                    let id = conv
+                        .agy_conversation_id
+                        .as_deref()
+                        .unwrap_or(&conv.local_id);
+                    ctx.copy_text(id.to_string());
+                }
+            }
+            OverviewAction::DeleteActive => {
+                if let Some(cid) = self.state.active_conv_id.clone() {
+                    self.delete_conversation(cid);
                 }
             }
         }
@@ -692,7 +825,8 @@ impl RustGravityNativeApp {
                 let bg_tx = self.bg_tx.clone();
                 let ctx = self.egui_ctx.clone();
                 self.rt.spawn(async move {
-                    let _ = std::fs::remove_file(storage.root_dir().join("google_profile_cache.json"));
+                    let _ =
+                        std::fs::remove_file(storage.root_dir().join("google_profile_cache.json"));
                     let res = logout_agy(agy_path.as_deref()).await;
                     let _ = bg_tx.send(BgResult::LogoutCompleted(res));
                     ctx.request_repaint();
@@ -720,13 +854,23 @@ impl RustGravityNativeApp {
                     ctx.request_repaint();
                 });
             }
-            SettingsAction::ClearLocalCaches => {
-                match self.storage.clear_ui_caches() {
-                    Ok(()) => {
-                        self.state.status_banner = Some("Local UI caches cleared.".to_string());
+            SettingsAction::ClearLocalCaches => match self.storage.clear_ui_caches() {
+                Ok(()) => self.state.status_banner = Some("Local UI caches cleared.".to_string()),
+                Err(e) => self.state.status_banner = Some(e),
+            },
+            SettingsAction::AddProject => {
+                self.spawn_pick_project_folder();
+            }
+            SettingsAction::RemoveProject(pid) => {
+                if self.storage.remove_project(&pid).is_ok() {
+                    self.state.projects.retain(|p| p.id != pid);
+                    for c in &mut self.state.conversations {
+                        if c.project_id.as_deref() == Some(pid.as_str()) {
+                            c.project_id = None;
+                        }
                     }
-                    Err(e) => {
-                        self.state.status_banner = Some(e);
+                    if self.state.active_project_id.as_deref() == Some(pid.as_str()) {
+                        self.state.active_project_id = None;
                     }
                 }
             }
@@ -784,15 +928,17 @@ impl RustGravityNativeApp {
 
         if escape {
             self.state.settings_open = false;
+            self.state.overview_open = false;
             self.state.renaming_conv_id = None;
         }
         if toggle_sidebar {
             self.state.sidebar_open = !self.state.sidebar_open;
         }
         if toggle_right {
-            self.state.right_panel_open = !self.state.right_panel_open;
             if self.state.right_panel_open {
-                self.refresh_active_right_tab();
+                self.state.right_panel_open = false;
+            } else {
+                self.open_right_panel_tab(self.state.right_panel_tab);
             }
         }
         if new_conv {
@@ -866,12 +1012,8 @@ impl RustGravityNativeApp {
                     self.state.conversations = conversations;
                     self.state.sort_all_latest_first();
                 }
-                BgResult::Health(health) => {
-                    self.state.agy_health = health;
-                }
-                BgResult::Models(models) => {
-                    self.state.models = models;
-                }
+                BgResult::Health(health) => self.state.agy_health = health,
+                BgResult::Models(models) => self.state.models = models,
                 BgResult::UsageSnapshot(res) => {
                     if let Ok(snap) = res {
                         self.state.usage_snapshot = Some(snap);
@@ -881,9 +1023,7 @@ impl RustGravityNativeApp {
                     self.state.analytics_loading = false;
                     self.state.token_analytics = Some(analytics);
                 }
-                BgResult::Customizations(cust) => {
-                    self.state.customizations = Some(cust);
-                }
+                BgResult::Customizations(cust) => self.state.customizations = Some(cust),
                 BgResult::RemoteStatus(res) => match res {
                     Ok(st) => {
                         if let Some(name) = &st.instance_name {
@@ -894,9 +1034,7 @@ impl RustGravityNativeApp {
                         self.state.remote_status = Some(st);
                         self.state.remote_error = None;
                     }
-                    Err(e) => {
-                        self.state.remote_error = Some(e);
-                    }
+                    Err(e) => self.state.remote_error = Some(e),
                 },
                 BgResult::AuthLoginStarted(res) => {
                     self.state.auth_busy = false;
@@ -905,9 +1043,7 @@ impl RustGravityNativeApp {
                             self.state.auth_login_url = Some(url);
                             self.state.auth_error = None;
                         }
-                        Err(e) => {
-                            self.state.auth_error = Some(e);
-                        }
+                        Err(e) => self.state.auth_error = Some(e),
                     }
                 }
                 BgResult::AuthLoginCompleted(res) => {
@@ -919,31 +1055,19 @@ impl RustGravityNativeApp {
                             self.state.auth_code_draft.clear();
                             self.state.auth_error = None;
                         }
-                        Err(e) => {
-                            self.state.auth_error = Some(e);
-                        }
+                        Err(e) => self.state.auth_error = Some(e),
                     }
                 }
                 BgResult::LogoutCompleted(res) => match res {
-                    Ok(health) => {
-                        self.state.agy_health = health;
-                    }
-                    Err(e) => {
-                        self.state.auth_error = Some(e);
-                    }
+                    Ok(health) => self.state.agy_health = health,
+                    Err(e) => self.state.auth_error = Some(e),
                 },
                 BgResult::TranscriptLoaded {
                     local_id,
                     transcript,
-                } => {
-                    self.state.insert_transcript(local_id, transcript);
-                }
-                BgResult::GitDiffLoaded { diff } => {
-                    self.state.git_diff = Some(diff);
-                }
-                BgResult::WorkspaceFilesLoaded { files } => {
-                    self.state.workspace_files = files;
-                }
+                } => self.state.insert_transcript(local_id, transcript),
+                BgResult::GitDiffLoaded { diff } => self.state.git_diff = Some(diff),
+                BgResult::WorkspaceFilesLoaded { files } => self.state.workspace_files = files,
                 BgResult::FilePreviewLoaded(res) => match res {
                     Ok(content) => {
                         self.state.selected_file_preview = Some(content);
@@ -997,14 +1121,20 @@ impl RustGravityNativeApp {
                         self.state.sort_all_latest_first();
                         self.create_conversation_for_project(Some(proj.id));
                     }
-                    Err(e) => {
-                        self.state.status_banner = Some(e);
-                    }
+                    Err(e) => self.state.status_banner = Some(e),
                 },
                 BgResult::PickedProjectFolder(None) => {}
-                BgResult::StatusNotice(msg) => {
-                    self.state.status_banner = Some(msg);
+                BgResult::PickedContextFile(Some(rel)) => {
+                    if !self.state.draft_text.is_empty() && !self.state.draft_text.ends_with(' ') {
+                        self.state.draft_text.push(' ');
+                    }
+                    self.state.draft_text.push('@');
+                    self.state.draft_text.push_str(&rel);
+                    self.state.draft_text.push(' ');
+                    self.focus_composer_next = true;
                 }
+                BgResult::PickedContextFile(None) => {}
+                BgResult::StatusNotice(msg) => self.state.status_banner = Some(msg),
             }
         }
     }
@@ -1041,332 +1171,202 @@ impl eframe::App for RustGravityNativeApp {
         self.handle_shortcuts(ctx);
         let p = self.state.palette;
 
-        // Top Antigravity-styled header bar
-        egui::TopBottomPanel::top("rg_top_bar")
+        // Top 28px Menubar (matches `.rg-menubar` in `src/main.ts` & `app.css`)
+        egui::TopBottomPanel::top("rg_menubar")
+            .exact_height(28.0)
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_topbar)
-                    .stroke(egui::Stroke::new(1.0, p.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(12.0, 7.0)),
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .inner_margin(Margin::symmetric(12.0, 3.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("◆ RustGravity")
+                        RichText::new("RustGravity")
                             .strong()
-                            .color(p.text_primary),
+                            .small()
+                            .color(p.text_secondary),
                     );
-                    ui.add_space(6.0);
-                    if ui.button("+ Workspace").clicked() {
-                        let bg_tx = self.bg_tx.clone();
-                        let repaint = ctx.clone();
-                        std::thread::spawn(move || {
-                            let picked = rfd::FileDialog::new()
-                                .pick_folder()
-                                .map(|path| path.to_string_lossy().to_string());
-                            let _ = bg_tx.send(BgResult::PickedProjectFolder(picked));
-                            repaint.request_repaint();
-                        });
+                    if ui.small_button("Workspace").clicked() {
+                        self.spawn_pick_project_folder();
                     }
-                    if ui
-                        .selectable_label(self.state.sidebar_open, "Sidebar")
-                        .clicked()
-                    {
+                    if ui.small_button("View").clicked() {
                         self.state.sidebar_open = !self.state.sidebar_open;
                     }
-                    if ui
-                        .selectable_label(self.state.right_panel_open, "Panel")
-                        .clicked()
-                    {
-                        self.state.right_panel_open = !self.state.right_panel_open;
-                        if self.state.right_panel_open {
-                            self.refresh_active_right_tab();
-                        }
-                    }
-                    if ui.button("Settings").clicked() {
+                    if ui.small_button("Settings").clicked() {
                         self.state.settings_open = !self.state.settings_open;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.state.agy_health.found {
-                            status_pill(ui, "agy missing", p.accent_red);
-                        } else if !self.state.agy_health.authenticated {
-                            status_pill(ui, "Sign in required", p.accent_amber);
-                        } else {
-                            let ver = self.state.agy_health.version.as_deref().unwrap_or("ready");
-                            status_pill(ui, &format!("agy {ver}"), p.accent_green);
-                        }
-
                         let remote_on = self
                             .state
                             .remote_status
                             .as_ref()
                             .map(|r| r.running)
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            || self.state.settings.remote_control_on_session;
                         if ui
-                            .selectable_label(
-                                remote_on,
-                                if remote_on { "Remote ON" } else { "Remote OFF" },
-                            )
+                            .small_button(if remote_on {
+                                "● Remote ON"
+                            } else {
+                                "○ Remote OFF"
+                            })
                             .clicked()
                         {
                             self.state.settings_open = true;
                             self.state.settings_tab = SettingsTab::Account;
                         }
+                        if !self.state.agy_health.found {
+                            status_pill(ui, "agy missing", p.accent_red);
+                        } else if !self.state.agy_health.authenticated {
+                            status_pill(ui, "Sign in", p.accent_amber);
+                        } else if let Some(ver) = &self.state.agy_health.version {
+                            status_pill(ui, &format!("agy {ver}"), p.accent_green);
+                        }
                     });
                 });
             });
 
-        // Left Sidebar (Antigravity dark rail, latest-to-oldest, zero scroll reset)
-        let mut selected_conv: Option<String> = None;
-        let mut new_conv_for_proj: Option<Option<String>> = None;
-        let mut toggle_pin_conv: Option<String> = None;
-        let mut start_rename_conv: Option<(String, String)> = None;
-        let mut delete_conv: Option<String> = None;
-
-        if self.state.sidebar_open {
-            egui::SidePanel::left("rg_sidebar")
-                .resizable(true)
-                .default_width(264.0)
-                .width_range(190.0..=460.0)
-                .frame(
-                    egui::Frame::none()
-                        .fill(p.bg_sidebar)
-                        .stroke(egui::Stroke::new(1.0, p.border_subtle))
-                        .inner_margin(egui::Margin::same(10.0)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_clip_rect(ui.max_rect());
-                    let new_btn = egui::Button::new(
-                        RichText::new("+  New Conversation")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent_blue)
-                    .rounding(egui::Rounding::same(9.0));
-                    if ui
-                        .add_sized([ui.available_width(), 32.0], new_btn)
-                        .clicked()
-                    {
-                        new_conv_for_proj = Some(self.state.active_project_id.clone());
+        // 1. Left Sidebar (`sidebar.ts` 1:1)
+        if let Some(sb_act) = render_sidebar(ctx, &mut self.state, &mut self.focus_search_next) {
+            match sb_act {
+                SidebarAction::ToggleSidebar => self.state.sidebar_open = !self.state.sidebar_open,
+                SidebarAction::NewConversation(pid) => {
+                    self.create_conversation_for_project(pid);
+                    self.focus_composer_next = true;
+                }
+                SidebarAction::AddProject => self.spawn_pick_project_folder(),
+                SidebarAction::SelectProject {
+                    project_id,
+                    first_conv_id,
+                } => {
+                    self.state.active_project_id = Some(project_id.clone());
+                    if let Some(cid) = first_conv_id {
+                        self.select_conversation(cid);
+                    } else {
+                        self.create_conversation_for_project(Some(project_id));
                     }
-                    ui.add_space(6.0);
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.state.sidebar_search)
-                            .hint_text("Filter conversations... (Ctrl+K)")
-                            .desired_width(f32::INFINITY),
+                }
+                SidebarAction::ToggleProjectCollapse(pid) => {
+                    if self.state.collapsed_projects.contains(&pid) {
+                        self.state.collapsed_projects.remove(&pid);
+                    } else {
+                        self.state.collapsed_projects.insert(pid);
+                    }
+                }
+                SidebarAction::SelectConversation(cid) => self.select_conversation(cid),
+                SidebarAction::TogglePin(cid) => self.toggle_pin_conversation(cid),
+                SidebarAction::StartRename(cid, title) => {
+                    self.state.renaming_conv_id = Some(cid);
+                    self.state.rename_draft = title;
+                }
+                SidebarAction::DeleteConversation(cid) => self.delete_conversation(cid),
+                SidebarAction::OpenSettings => {
+                    self.state.settings_open = true;
+                }
+            }
+        }
+
+        // 2. Right Panel (`right_panel.ts` 1:1)
+        if let Some(rp_act) = render_right_panel(ctx, &mut self.state, &mut self.md_cache) {
+            match rp_act {
+                RightPanelAction::SwitchTab(tab) => self.open_right_panel_tab(tab),
+                RightPanelAction::RefreshGitDiff(filter) => self.load_git_diff_async(filter),
+                RightPanelAction::PreviewWorkspaceFile(rel) => self.load_file_preview_async(rel),
+                RightPanelAction::PreviewArtifact(file) => self.load_artifact_preview_async(file),
+                RightPanelAction::MentionFileInComposer(rel) => {
+                    if !self.state.draft_text.is_empty() && !self.state.draft_text.ends_with(' ') {
+                        self.state.draft_text.push(' ');
+                    }
+                    self.state.draft_text.push('@');
+                    self.state.draft_text.push_str(&rel);
+                    self.state.draft_text.push(' ');
+                    self.focus_composer_next = true;
+                }
+                RightPanelAction::Close => self.state.right_panel_open = false,
+            }
+        }
+
+        // 3. Bottom Floating Pill Composer (`composer.ts` 1:1)
+        if let Some(comp_act) =
+            render_composer(ctx, &mut self.state, &mut self.focus_composer_next)
+        {
+            match comp_act {
+                ComposerAction::UpdateConfig {
+                    model,
+                    effort,
+                    mode,
+                } => self.update_active_config(model, effort, mode),
+                ComposerAction::SendOrStop => self.handle_send_or_stop(),
+                ComposerAction::RemoveQueued { conv_id, index } => {
+                    if let Some(q) = self.state.queued_prompts_by_conv.get_mut(&conv_id) {
+                        q.remove(index);
+                    }
+                }
+                ComposerAction::OpenUsageView => {
+                    self.state.settings_open = true;
+                    self.state.settings_tab = SettingsTab::Models;
+                    self.refresh_usage_and_analytics_async();
+                }
+                ComposerAction::PickContextFile => self.spawn_pick_context_file(),
+                ComposerAction::AddProjectFolder => self.spawn_pick_project_folder(),
+            }
+        }
+
+        // 4. Center Chat Canvas (`chat.ts` 1:1)
+        if let Some(chat_act) = render_chat_area(ctx, &self.state, &mut self.md_cache) {
+            match chat_act {
+                ChatAction::ExpandSidebar => self.state.sidebar_open = true,
+                ChatAction::ToggleOverview => {
+                    self.state.overview_open = !self.state.overview_open;
+                    if self.state.overview_open {
+                        self.state.right_panel_open = false;
+                        if let Some(cid) = self.state.active_conv_id.clone() {
+                            self.load_overview_async(cid);
+                        }
+                        self.load_git_diff_async(None);
+                    }
+                }
+                ChatAction::ToggleRightPanel => {
+                    if self.state.right_panel_open {
+                        self.state.right_panel_open = false;
+                    } else {
+                        self.open_right_panel_tab(self.state.right_panel_tab);
+                    }
+                }
+                ChatAction::InspectToolOutput => {
+                    self.open_right_panel_tab(RightPanelTab::Tasks);
+                }
+                ChatAction::ApproveRetry {
+                    conv_id,
+                    mode,
+                    turn_id,
+                } => {
+                    self.state.dismissed_denial_turns.insert(turn_id);
+                    self.dispatch_prompt(
+                        conv_id,
+                        "Please proceed with the previously blocked action.".to_string(),
+                        Some(mode),
                     );
-                    if self.focus_search_next {
-                        search_resp.request_focus();
-                        self.focus_search_next = false;
-                    }
-                    ui.add_space(6.0);
-                    ui.separator();
-
-                    let q = self.state.sidebar_search.trim().to_ascii_lowercase();
-                    let active_id = self.state.active_conv_id.clone();
-
-                    ScrollArea::vertical()
-                        .id_salt("rg_sidebar_scroll")
-                        .show(ui, |ui| {
-                            // Pinned section
-                            let pinned: Vec<_> = self
-                                .state
-                                .conversations
-                                .iter()
-                                .filter(|c| {
-                                    c.pinned
-                                        && (q.is_empty()
-                                            || c.title.to_ascii_lowercase().contains(&q))
-                                })
-                                .cloned()
-                                .collect();
-                            if !pinned.is_empty() {
-                                ui.label(RichText::new("PINNED").small().color(p.text_muted));
-                                ui.add_space(2.0);
-                                for conv in pinned {
-                                    render_conv_row(
-                                        ui,
-                                        p,
-                                        &conv,
-                                        active_id.as_deref(),
-                                        &mut selected_conv,
-                                        &mut toggle_pin_conv,
-                                        &mut start_rename_conv,
-                                        &mut delete_conv,
-                                    );
-                                }
-                                ui.add_space(8.0);
-                            }
-
-                            // Projects section (sorted latest-to-oldest)
-                            ui.label(RichText::new("PROJECTS").small().color(p.text_muted));
-                            ui.add_space(2.0);
-                            for proj in self.state.projects.clone() {
-                                let proj_convs: Vec<_> = self
-                                    .state
-                                    .conversations
-                                    .iter()
-                                    .filter(|c| {
-                                        c.project_id.as_deref() == Some(proj.id.as_str())
-                                            && (q.is_empty()
-                                                || c.title.to_ascii_lowercase().contains(&q)
-                                                || proj.name.to_ascii_lowercase().contains(&q))
-                                    })
-                                    .cloned()
-                                    .collect();
-                                let is_collapsed =
-                                    q.is_empty() && self.state.collapsed_projects.contains(&proj.id);
-
-                                ui.horizontal(|ui| {
-                                    let arrow = if is_collapsed { "▸" } else { "▾" };
-                                    if ui.small_button(arrow).clicked() {
-                                        if is_collapsed {
-                                            self.state.collapsed_projects.remove(&proj.id);
-                                        } else {
-                                            self.state.collapsed_projects.insert(proj.id.clone());
-                                        }
-                                    }
-                                    let is_active_proj = self.state.active_project_id.as_deref()
-                                        == Some(proj.id.as_str());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("+")
-                                                .on_hover_text("New chat in project")
-                                                .clicked()
-                                            {
-                                                new_conv_for_proj = Some(Some(proj.id.clone()));
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    let label = egui::Label::new(
-                                                        RichText::new(&proj.name).strong().color(
-                                                            if is_active_proj {
-                                                                p.accent_blue
-                                                            } else {
-                                                                p.text_primary
-                                                            },
-                                                        ),
-                                                    )
-                                                    .truncate()
-                                                    .sense(egui::Sense::click());
-                                                    if ui.add(label).clicked() {
-                                                        if let Some(first) = proj_convs.first() {
-                                                            selected_conv =
-                                                                Some(first.local_id.clone());
-                                                        } else {
-                                                            new_conv_for_proj =
-                                                                Some(Some(proj.id.clone()));
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        },
-                                    );
-                                });
-
-                                if !is_collapsed {
-                                    ui.indent(format!("proj_indent_{}", proj.id), |ui| {
-                                        for conv in proj_convs {
-                                            render_conv_row(
-                                                ui,
-                                                p,
-                                                &conv,
-                                                active_id.as_deref(),
-                                                &mut selected_conv,
-                                                &mut toggle_pin_conv,
-                                                &mut start_rename_conv,
-                                                &mut delete_conv,
-                                            );
-                                        }
-                                    });
-                                }
-                                ui.add_space(4.0);
-                            }
-
-                            // Ungrouped conversations
-                            let ungrouped: Vec<_> = self
-                                .state
-                                .conversations
-                                .iter()
-                                .filter(|c| {
-                                    c.project_id.is_none()
-                                        && (q.is_empty()
-                                            || c.title.to_ascii_lowercase().contains(&q))
-                                })
-                                .cloned()
-                                .collect();
-                            if !ungrouped.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("NOT IN PROJECT").small().color(p.text_muted),
-                                );
-                                ui.add_space(2.0);
-                                for conv in ungrouped {
-                                    render_conv_row(
-                                        ui,
-                                        p,
-                                        &conv,
-                                        active_id.as_deref(),
-                                        &mut selected_conv,
-                                        &mut toggle_pin_conv,
-                                        &mut start_rename_conv,
-                                        &mut delete_conv,
-                                    );
-                                }
-                            }
-                        });
-                });
-        }
-
-        if let Some(cid) = selected_conv {
-            self.select_conversation(cid);
-        }
-        if let Some(pid) = new_conv_for_proj {
-            self.create_conversation_for_project(pid);
-        }
-        if let Some(cid) = toggle_pin_conv {
-            if let Ok(Some(mut meta)) = self.storage.get_conversation(&cid) {
-                meta.pinned = !meta.pinned;
-                if let Ok(updated) = self.storage.update_conversation(meta) {
-                    if let Some(slot) = self
-                        .state
-                        .conversations
-                        .iter_mut()
-                        .find(|c| c.local_id == cid)
-                    {
-                        *slot = updated;
-                    }
                 }
-            }
-        }
-        if let Some((cid, title)) = start_rename_conv {
-            self.state.renaming_conv_id = Some(cid);
-            self.state.rename_draft = title;
-        }
-        if let Some(cid) = delete_conv {
-            let sessions = self.sessions.clone();
-            let cid_clone = cid.clone();
-            self.rt.spawn(async move {
-                let _ = sessions.stop_active(&cid_clone).await;
-            });
-            let _ = self.storage.delete_conversation(&cid);
-            self.state.conversations.retain(|c| c.local_id != cid);
-            self.state.transcripts.remove(&cid);
-            if self.state.active_conv_id.as_deref() == Some(cid.as_str()) {
-                let next_id = self.state.conversations.first().map(|c| c.local_id.clone());
-                if let Some(nid) = next_id {
-                    self.select_conversation(nid);
-                } else {
-                    self.state.active_conv_id = None;
+                ChatAction::DismissDenial(tid) => {
+                    self.state.dismissed_denial_turns.insert(tid);
                 }
+                ChatAction::OpenAuthSettings => {
+                    self.state.settings_open = true;
+                    self.state.settings_tab = SettingsTab::Account;
+                }
+                ChatAction::Overview(ov_act) => self.handle_overview_action(ov_act, ctx),
             }
         }
 
-        // Inline Rename Dialog
+        // 5. Floating Overview Card (`overview_panel.ts` 1:1)
+        if let Some(ov_act) = render_floating_overview(ctx, &self.state) {
+            self.handle_overview_action(ov_act, ctx);
+        }
+
+        // 6. Inline Rename Modal
         if let Some(renaming_id) = self.state.renaming_conv_id.clone() {
             let mut open = true;
             let mut commit_rename = false;
@@ -1415,681 +1415,9 @@ impl eframe::App for RustGravityNativeApp {
             }
         }
 
-        // Right Panel (#3: Review Diff, Workspace Files + Preview, Tasks, Artifacts)
-        if let Some(rp_action) = render_right_panel(ctx, &mut self.state, &mut self.md_cache) {
-            match rp_action {
-                RightPanelAction::SwitchTab(tab) => {
-                    self.state.right_panel_tab = tab;
-                    self.refresh_active_right_tab();
-                }
-                RightPanelAction::RefreshGitDiff(filter) => {
-                    self.load_git_diff_async(filter);
-                }
-                RightPanelAction::PreviewWorkspaceFile(rel_path) => {
-                    self.load_file_preview_async(rel_path);
-                }
-                RightPanelAction::PreviewArtifact(filename) => {
-                    self.load_artifact_preview_async(filename);
-                }
-                RightPanelAction::MentionFileInComposer(rel_path) => {
-                    if !self.state.draft_text.is_empty() && !self.state.draft_text.ends_with(' ') {
-                        self.state.draft_text.push(' ');
-                    }
-                    self.state.draft_text.push('@');
-                    self.state.draft_text.push_str(&rel_path);
-                    self.state.draft_text.push(' ');
-                    self.focus_composer_next = true;
-                }
-                RightPanelAction::Close => {
-                    self.state.right_panel_open = false;
-                }
-            }
-        }
-
-        // Floating Pill Bottom Composer Panel
-        let (cur_model, cur_effort, cur_mode) = self.state.active_model_effort_mode();
-        let mut next_config: Option<(String, String, ExecutionMode)> = None;
-        let mut trigger_send_or_stop = false;
-        let mut remove_queued_idx: Option<(String, usize)> = None;
-        let mut composer_pill_rect: Option<egui::Rect> = None;
-
-        egui::TopBottomPanel::bottom("rg_composer_panel")
-            .resizable(true)
-            .default_height(152.0)
-            .min_height(118.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(p.bg_canvas)
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                let avail = ui.available_width();
-                let col_w = avail.min(840.0);
-                let side_pad = ((avail - col_w) * 0.5).max(0.0);
-
-                egui::Frame::none()
-                    .inner_margin(egui::Margin {
-                        left: side_pad,
-                        right: side_pad,
-                        top: 0.0,
-                        bottom: 0.0,
-                    })
-                    .show(ui, |ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-
-                        // Queued prompts bar
-                        if let Some(cid) = self.state.active_conv_id.clone() {
-                            if let Some(queue) = self.state.queued_prompts_by_conv.get(&cid) {
-                                if !queue.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new("Queued:").small().color(p.text_muted),
-                                        );
-                                        for (idx, qtext) in queue.iter().enumerate() {
-                                            let short: String = qtext.chars().take(32).collect();
-                                            if ui.small_button(format!("{short}  ✕")).clicked() {
-                                                remove_queued_idx = Some((cid.clone(), idx));
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                            }
-                        }
-
-                        // Elevated pill composer box (fixed ID so focus/cursor NEVER drops!)
-                        let pill_resp = composer_pill_frame(p).show(ui, |ui| {
-                            // Compact Markdown text formatting toolbar
-                            ui.horizontal(|ui| {
-                                let fmt_actions: &[(&str, &str, &str)] = &[
-                                    ("B", "Bold", "**bold**"),
-                                    ("I", "Italic", "*italic*"),
-                                    ("</>", "Inline code", "`code`"),
-                                    ("```", "Code block", "\n```\n\n```\n"),
-                                    (">", "Blockquote", "\n> "),
-                                    ("•", "Bullet list", "\n- "),
-                                ];
-                                for (label, tip, snippet) in fmt_actions {
-                                    if ui.small_button(*label).on_hover_text(*tip).clicked() {
-                                        self.state.draft_text.push_str(snippet);
-                                        self.focus_composer_next = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(&mut self.state.draft_text)
-                                    .id(egui::Id::new("rg_composer_input"))
-                                    .hint_text(
-                                        "Ask anything...  (/ for commands, @ for files, Enter to send)",
-                                    )
-                                    .frame(false)
-                                    .desired_rows(2)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if self.focus_composer_next {
-                                resp.request_focus();
-                                self.focus_composer_next = false;
-                            }
-                            if resp.has_focus() {
-                                let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
-                                let shift = ui.input(|i| i.modifiers.shift);
-                                let cmd = ui.input(|i| i.modifiers.command);
-                                let should_send = match self.state.settings.send_key {
-                                    SendKey::Enter => enter_pressed && !shift,
-                                    SendKey::CtrlEnter => enter_pressed && cmd,
-                                };
-                                if should_send {
-                                    if self.state.draft_text.ends_with('\n') {
-                                        self.state.draft_text.pop();
-                                    }
-                                    trigger_send_or_stop = true;
-                                }
-                            }
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                // Cascading Model Family -> Hover Effort submenu (matching RustGravity)
-                                if let Some((picked_model, picked_effort)) =
-                                    render_cascading_model_picker(
-                                        ui,
-                                        p,
-                                        &self.state.models,
-                                        &cur_model,
-                                        &cur_effort,
-                                    )
-                                {
-                                    next_config = Some((picked_model, picked_effort, cur_mode));
-                                }
-
-                                egui::ComboBox::from_id_salt("composer_mode_combo")
-                                    .selected_text(format!("{:?}", cur_mode))
-                                    .width(120.0)
-                                    .show_ui(ui, |ui| {
-                                        for mode_opt in [
-                                            ExecutionMode::RequestReview,
-                                            ExecutionMode::AcceptEdits,
-                                            ExecutionMode::Plan,
-                                            ExecutionMode::Turbo,
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    mode_opt == cur_mode,
-                                                    format!("{:?}", mode_opt),
-                                                )
-                                                .clicked()
-                                            {
-                                                next_config = Some((
-                                                    cur_model.clone(),
-                                                    cur_effort.clone(),
-                                                    mode_opt,
-                                                ));
-                                            }
-                                        }
-                                    });
-
-                                let is_busy = self
-                                    .state
-                                    .active_conv_id
-                                    .as_deref()
-                                    .map(|id| self.state.is_conv_busy(id))
-                                    .unwrap_or(false);
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let (btn_label, btn_fill) =
-                                            if is_busy && self.state.draft_text.trim().is_empty() {
-                                                ("Stop", p.accent_red)
-                                            } else if is_busy {
-                                                ("Queue", p.accent_amber)
-                                            } else {
-                                                ("Send  ↵", p.accent_blue)
-                                            };
-                                        let btn = egui::Button::new(
-                                            RichText::new(btn_label)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(btn_fill)
-                                        .rounding(egui::Rounding::same(8.0));
-                                        if ui.add(btn).clicked() {
-                                            trigger_send_or_stop = true;
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                        composer_pill_rect = Some(pill_resp.response.rect);
-                    });
-            });
-
-        // Floating Slash (/) and File Mention (@) Popover (rendered in separate Area so TextEdit NEVER loses focus!)
-        if let Some(pill_rect) = composer_pill_rect {
-            let draft_trim = self.state.draft_text.trim_start().to_string();
-            if draft_trim.starts_with('/') && !draft_trim.contains(' ') {
-                let matches: Vec<_> = SLASH_COMMANDS
-                    .iter()
-                    .filter(|(cmd, _)| cmd.starts_with(draft_trim.as_str()))
-                    .collect();
-                if !matches.is_empty() {
-                    egui::Area::new(egui::Id::new("rg_composer_popover"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(egui::pos2(pill_rect.left(), (pill_rect.top() - 8.0).max(40.0)))
-                        .pivot(egui::Align2::LEFT_BOTTOM)
-                        .show(ctx, |ui| {
-                            card_frame(p).show(ui, |ui| {
-                                ui.set_max_width(pill_rect.width());
-                                ui.vertical(|ui| {
-                                    for (cmd, desc) in matches {
-                                        if ui
-                                            .button(format!("{cmd}  —  {desc}"))
-                                            .clicked()
-                                        {
-                                            self.state.draft_text = (*cmd).to_string();
-                                            trigger_send_or_stop = true;
-                                            self.focus_composer_next = true;
-                                        }
-                                    }
-                                });
-                            });
-                        });
-                }
-            } else if let Some(at_pos) = self.state.draft_text.rfind('@') {
-                let tail = self.state.draft_text[at_pos + 1..].to_string();
-                if !tail.contains(' ') && !self.state.workspace_files.is_empty() {
-                    let needle = tail.to_ascii_lowercase();
-                    let picks: Vec<String> = self
-                        .state
-                        .workspace_files
-                        .iter()
-                        .filter(|f| {
-                            needle.is_empty() || f.to_ascii_lowercase().contains(&needle)
-                        })
-                        .take(8)
-                        .cloned()
-                        .collect();
-                    if !picks.is_empty() {
-                        egui::Area::new(egui::Id::new("rg_composer_popover"))
-                            .order(egui::Order::Foreground)
-                            .fixed_pos(egui::pos2(
-                                pill_rect.left(),
-                                (pill_rect.top() - 8.0).max(40.0),
-                            ))
-                            .pivot(egui::Align2::LEFT_BOTTOM)
-                            .show(ctx, |ui| {
-                                card_frame(p).show(ui, |ui| {
-                                    ui.set_max_width(pill_rect.width());
-                                    ui.vertical(|ui| {
-                                        for file in picks {
-                                            if ui.small_button(format!("@{file}")).clicked() {
-                                                self.state.draft_text.truncate(at_pos);
-                                                self.state.draft_text.push('@');
-                                                self.state.draft_text.push_str(&file);
-                                                self.state.draft_text.push(' ');
-                                                self.focus_composer_next = true;
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                    }
-                }
-            }
-        }
-
-        if let Some((cid, idx)) = remove_queued_idx {
-            if let Some(q) = self.state.queued_prompts_by_conv.get_mut(&cid) {
-                q.remove(idx);
-            }
-        }
-        if let Some((m, e, mode)) = next_config {
-            self.update_active_config(m, e, mode);
-        }
-        if trigger_send_or_stop {
-            self.handle_send_or_stop();
-        }
-
-        // Center Chat Viewport (#1: Antigravity-styled centered stream + rich Markdown + syntax highlight)
-        let mut retry_mode: Option<(String, ExecutionMode)> = None;
-        let mut dismiss_denial_turn: Option<String> = None;
-        let mut open_auth_settings = false;
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(p.bg_canvas)
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                if let Some(banner) = &self.state.status_banner {
-                    ui.label(RichText::new(banner).color(p.accent_amber));
-                    ui.separator();
-                }
-
-                // Breadcrumb header
-                let active_conv = self.state.active_conversation().cloned();
-                let proj_name = self
-                    .state
-                    .effective_project_id()
-                    .and_then(|pid| self.state.projects.iter().find(|pr| pr.id == pid))
-                    .map(|pr| pr.name.as_str())
-                    .unwrap_or("Workspace");
-                let title = active_conv
-                    .as_ref()
-                    .map(|c| c.title.as_str())
-                    .unwrap_or("New Conversation");
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(proj_name).color(p.text_muted));
-                    ui.label(RichText::new("/").color(p.text_muted));
-                    ui.label(RichText::new(title).strong().size(14.5));
-                    if let Some(cid) = self.state.active_conv_id.as_deref() {
-                        if self.state.is_conv_busy(cid) {
-                            ui.spinner();
-                            status_pill(ui, "Generating", p.accent_blue);
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.separator();
-
-                // Auth banner if agy is not signed in
-                if self.state.agy_health.found && !self.state.agy_health.authenticated {
-                    ui.add_space(6.0);
-                    card_frame(p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Google Sign-In required to send messages via agy CLI.")
-                                    .color(p.accent_amber),
-                            );
-                            if ui.button("Sign In in Settings").clicked() {
-                                open_auth_settings = true;
-                            }
-                        });
-                    });
-                }
-
-                ScrollArea::vertical()
-                    .id_salt("rg_chat_scroll")
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let avail = ui.available_width();
-                        let col_w = avail.min(840.0);
-                        let side_pad = ((avail - col_w) * 0.5).max(0.0);
-
-                        // Frame margin centering keeps vertical TextWrapMode::Wrap intact (never clips behind sidebar!)
-                        egui::Frame::none()
-                            .inner_margin(egui::Margin {
-                                left: side_pad,
-                                right: side_pad,
-                                top: 0.0,
-                                bottom: 0.0,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(col_w);
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-
-                                let Some(cid) = self.state.active_conv_id.clone() else {
-                                    ui.add_space(64.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new("◆ RustGravity Native")
-                                                .strong()
-                                                .size(22.0),
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "Zero-WebView2 native Rust workspace powered by Google Antigravity CLI.",
-                                            )
-                                            .color(p.text_muted),
-                                        );
-                                    });
-                                    return;
-                                };
-
-                                let turns = self
-                                    .state
-                                    .transcripts
-                                    .get(&cid)
-                                    .map(|t| t.turns.clone())
-                                    .unwrap_or_default();
-
-                                if turns.is_empty() {
-                                    ui.add_space(64.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new("◆ Ready when you are")
-                                                .strong()
-                                                .size(20.0),
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "Type a prompt below, use @ to mention workspace files, or / for commands.",
-                                            )
-                                            .color(p.text_muted),
-                                        );
-                                    });
-                                } else {
-                                    let last_idx = turns.len().saturating_sub(1);
-                                    let verbose = self.state.settings.conversation_steps == "verbose";
-
-                                    for (idx, turn) in turns.iter().enumerate() {
-                                        ui.add_space(8.0);
-                                        // User message bubble with explicit word wrap
-                                        user_bubble_frame(p).show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&turn.user_text)
-                                                        .color(p.text_primary),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                        ui.add_space(8.0);
-
-                                        // Assistant steps (Thinking, Tool, Rich Markdown Response)
-                                        for step in &turn.steps {
-                                            match step.kind {
-                                                StepKind::Thinking => {
-                                                    card_frame(p).show(ui, |ui| {
-                                                        ui.set_width(ui.available_width());
-                                                        let dur = step
-                                                            .duration_seconds
-                                                            .map(|d| format!(" • {:.1}s", d))
-                                                            .unwrap_or_default();
-                                                        egui::CollapsingHeader::new(
-                                                            RichText::new(format!("Thinking{dur}"))
-                                                                .color(p.text_secondary),
-                                                        )
-                                                        .id_salt(format!(
-                                                            "think_{}_{}",
-                                                            turn.turn_id, step.step_index
-                                                        ))
-                                                        .default_open(
-                                                            step.status == StepStatus::Active
-                                                                || verbose,
-                                                        )
-                                                        .show(ui, |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&step.text)
-                                                                        .color(p.text_muted),
-                                                                )
-                                                                .wrap(),
-                                                            );
-                                                        });
-                                                    });
-                                                    ui.add_space(6.0);
-                                                }
-                                                StepKind::Tool | StepKind::PermissionDenied => {
-                                                    let tname =
-                                                        step.tool_name.as_deref().unwrap_or("tool");
-                                                    let st_color = match step.status {
-                                                        StepStatus::Active => p.accent_blue,
-                                                        StepStatus::Done => p.accent_green,
-                                                        StepStatus::Error => p.accent_red,
-                                                    };
-                                                    card_frame(p).show(ui, |ui| {
-                                                        ui.set_width(ui.available_width());
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new(format!("Tool: {tname}"))
-                                                                    .strong(),
-                                                            );
-                                                            status_pill(
-                                                                ui,
-                                                                &format!("{:?}", step.status),
-                                                                st_color,
-                                                            );
-                                                        });
-                                                        egui::CollapsingHeader::new("Details")
-                                                            .id_salt(format!(
-                                                                "tool_{}_{}",
-                                                                turn.turn_id, step.step_index
-                                                            ))
-                                                            .default_open(
-                                                                step.kind
-                                                                    == StepKind::PermissionDenied
-                                                                    || verbose,
-                                                            )
-                                                            .show(ui, |ui| {
-                                                                if let Some(params) =
-                                                                    &step.tool_params_json
-                                                                {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(params)
-                                                                                .monospace()
-                                                                                .size(11.5),
-                                                                        )
-                                                                        .wrap(),
-                                                                    );
-                                                                }
-                                                                if let Some(o) = &step.tool_output {
-                                                                    ui.separator();
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(o)
-                                                                                .monospace()
-                                                                                .size(11.5),
-                                                                        )
-                                                                        .wrap(),
-                                                                    );
-                                                                }
-                                                                if let Some(e) = &step.error_message
-                                                                {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(e)
-                                                                                .color(p.accent_red),
-                                                                        )
-                                                                        .wrap(),
-                                                                    );
-                                                                }
-                                                            });
-                                                    });
-                                                    ui.add_space(6.0);
-                                                }
-                                                StepKind::AgentResponse => {
-                                                    CommonMarkViewer::new()
-                                                        .max_image_width(Some(720))
-                                                        .show(ui, &mut self.md_cache, &step.text);
-                                                    ui.add_space(6.0);
-                                                }
-                                                StepKind::UserInput => {}
-                                            }
-                                        }
-
-                                        if idx == last_idx
-                                            && self.state.is_conv_busy(&cid)
-                                            && turn.steps.is_empty()
-                                        {
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label(
-                                                    RichText::new("Starting turn...")
-                                                        .color(p.text_muted),
-                                                );
-                                            });
-                                        }
-
-                                        // Permission approval card
-                                        let has_denial = idx == last_idx
-                                            && !self
-                                                .state
-                                                .dismissed_denial_turns
-                                                .contains(&turn.turn_id)
-                                            && (!turn.denied_actions.is_empty()
-                                                || turn.steps.iter().any(|s| {
-                                                    s.kind == StepKind::PermissionDenied
-                                                }));
-                                        if has_denial {
-                                            card_frame(p).show(ui, |ui| {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    status_pill(
-                                                        ui,
-                                                        "Permission required",
-                                                        p.accent_amber,
-                                                    );
-                                                    if ui.button("Approve (Accept Edits)").clicked()
-                                                    {
-                                                        retry_mode = Some((
-                                                            cid.clone(),
-                                                            ExecutionMode::AcceptEdits,
-                                                        ));
-                                                        dismiss_denial_turn =
-                                                            Some(turn.turn_id.clone());
-                                                    }
-                                                    if ui.button("Approve (Turbo)").clicked() {
-                                                        retry_mode = Some((
-                                                            cid.clone(),
-                                                            ExecutionMode::Turbo,
-                                                        ));
-                                                        dismiss_denial_turn =
-                                                            Some(turn.turn_id.clone());
-                                                    }
-                                                    if ui.button("Keep Denied").clicked() {
-                                                        dismiss_denial_turn =
-                                                            Some(turn.turn_id.clone());
-                                                    }
-                                                });
-                                            });
-                                            ui.add_space(4.0);
-                                        }
-
-                                        // Turn footer
-                                        ui.horizontal(|ui| {
-                                            let full_resp: String = turn
-                                                .steps
-                                                .iter()
-                                                .filter(|s| s.kind == StepKind::AgentResponse)
-                                                .map(|s| s.text.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join("\n");
-                                            if !full_resp.is_empty()
-                                                && ui.small_button("Copy").clicked()
-                                            {
-                                                ui.ctx().copy_text(full_resp);
-                                            }
-                                            let tokens = turn
-                                                .usage
-                                                .as_ref()
-                                                .map(|u| format!("  •  {} tokens", u.total_tokens))
-                                                .unwrap_or_default();
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}{}",
-                                                    format_relative_age(turn.created_at_ms),
-                                                    tokens
-                                                ))
-                                                .small()
-                                                .color(p.text_muted),
-                                            );
-                                        });
-                                        ui.add_space(6.0);
-                                        ui.separator();
-                                    }
-                                }
-
-                                if let Some(err) = self.state.last_error_by_conv.get(&cid) {
-                                    ui.add_space(6.0);
-                                    card_frame(p).show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!("Session Error: {err}"))
-                                                    .color(p.accent_red),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                }
-                            });
-                    });
-            });
-
-        if open_auth_settings {
-            self.state.settings_open = true;
-            self.state.settings_tab = SettingsTab::Account;
-        }
-        if let Some(tid) = dismiss_denial_turn {
-            self.state.dismissed_denial_turns.insert(tid);
-        }
-        if let Some((cid, mode)) = retry_mode {
-            self.dispatch_prompt(
-                cid,
-                "Please proceed with the previously blocked action.".to_string(),
-                Some(mode),
-            );
-        }
-
-        // Settings Modal (#4: General, Appearance, Models/Analytics, Customizations, Account/QR, Storage)
-        if let Some(s_action) = render_settings_modal(ctx, &mut self.state) {
-            self.handle_settings_action(s_action);
+        // 7. Settings Modal (`settings_modal.ts` + `token_analytics.ts` 1:1)
+        if let Some(s_act) = render_settings_modal(ctx, &mut self.state) {
+            self.handle_settings_action(s_act);
         }
     }
 
@@ -2101,87 +1429,17 @@ impl eframe::App for RustGravityNativeApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_conv_row(
-    ui: &mut egui::Ui,
-    p: crate::theme::Palette,
-    conv: &rustgravity_core::models::ConversationMeta,
-    active_id: Option<&str>,
-    selected_conv: &mut Option<String>,
-    toggle_pin_conv: &mut Option<String>,
-    start_rename_conv: &mut Option<(String, String)>,
-    delete_conv: &mut Option<String>,
-) {
-    let is_active = active_id == Some(conv.local_id.as_str());
-    let bg = if is_active {
-        p.accent_blue_subtle
-    } else {
-        Color32::TRANSPARENT
-    };
-    let frame_resp = egui::Frame::none()
-        .fill(bg)
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let age = format_relative_age(conv.updated_at_ms);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !age.is_empty() {
-                        ui.label(RichText::new(age).small().color(p.text_muted));
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let rich = if is_active {
-                            RichText::new(&conv.title).strong().color(p.text_primary)
-                        } else {
-                            RichText::new(&conv.title).color(p.text_secondary)
-                        };
-                        let resp = ui.add(
-                            egui::Label::new(rich)
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                        );
-                        if resp.clicked() {
-                            *selected_conv = Some(conv.local_id.clone());
-                        }
-                        resp.context_menu(|ui| {
-                            if ui
-                                .button(if conv.pinned { "Unpin" } else { "Pin" })
-                                .clicked()
-                            {
-                                *toggle_pin_conv = Some(conv.local_id.clone());
-                                ui.close_menu();
-                            }
-                            if ui.button("Rename").clicked() {
-                                *start_rename_conv =
-                                    Some((conv.local_id.clone(), conv.title.clone()));
-                                ui.close_menu();
-                            }
-                            if ui.button("Delete").clicked() {
-                                *delete_conv = Some(conv.local_id.clone());
-                                ui.close_menu();
-                            }
-                        });
-                    });
-                });
-            });
-        });
-    if frame_resp.response.interact(egui::Sense::click()).clicked() {
-        *selected_conv = Some(conv.local_id.clone());
-    }
-}
-
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
+            .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([860.0, 560.0])
-            .with_title("RustGravity Native"),
+            .with_title("RustGravity"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "RustGravity Native",
+        "RustGravity",
         options,
         Box::new(|cc| Ok(Box::new(RustGravityNativeApp::new(cc)))),
     )

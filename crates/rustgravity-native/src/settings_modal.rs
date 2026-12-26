@@ -23,6 +23,8 @@ pub enum SettingsAction {
     RemoteControl(String),
     SetRemoteDeviceName(String),
     ClearLocalCaches,
+    RemoveProject(String),
+    AddProject,
     Close,
 }
 
@@ -73,6 +75,7 @@ pub fn render_settings_modal(
                                 (SettingsTab::Appearance, "Appearance"),
                                 (SettingsTab::Models, "Models & Usage"),
                                 (SettingsTab::Customizations, "Customizations"),
+                                (SettingsTab::Projects, "Projects"),
                                 (SettingsTab::Account, "Account & Remote"),
                                 (SettingsTab::Storage, "Storage"),
                                 (SettingsTab::Shortcuts, "Shortcuts"),
@@ -126,6 +129,9 @@ pub fn render_settings_modal(
                                 SettingsTab::Models => render_models_tab(ui, state, &mut action),
                                 SettingsTab::Customizations => {
                                     render_customizations_tab(ui, state, &mut action)
+                                }
+                                SettingsTab::Projects => {
+                                    render_projects_tab(ui, state, &mut action)
                                 }
                                 SettingsTab::Account => {
                                     render_account_tab(ui, state, &mut action)
@@ -463,23 +469,64 @@ fn render_models_tab(
     if let Some(analytics) = &state.token_analytics {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!(
-                    "Local Token Analytics ({} conversations scanned)",
-                    analytics.scanned_conversations
-                ))
-                .strong(),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Local Token Analytics ({} conversations scanned)",
+                        analytics.scanned_conversations
+                    ))
+                    .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Copy Table").clicked() {
+                        let mut md = format!(
+                            "### Local Token Analytics\n- Last 24h: {} direct I/O ({} in / {} out / {} cache_read)\n- All-Time: {} direct I/O ({} in / {} out / {} cache_read)\n\n| Model | Direct I/O | Input | Output | Cache Read | Share |\n| --- | ---: | ---: | ---: | ---: | ---: |\n",
+                            analytics.last_24h.direct_io_tokens,
+                            analytics.last_24h.input_tokens,
+                            analytics.last_24h.output_tokens,
+                            analytics.last_24h.cache_read_tokens,
+                            analytics.all_time.direct_io_tokens,
+                            analytics.all_time.input_tokens,
+                            analytics.all_time.output_tokens,
+                            analytics.all_time.cache_read_tokens,
+                        );
+                        for row in &analytics.models {
+                            md.push_str(&format!(
+                                "| {} | {} | {} | {} | {} | {:.1}% |\n",
+                                row.model,
+                                row.direct_io_tokens,
+                                row.input_tokens,
+                                row.output_tokens,
+                                row.cache_read_tokens,
+                                row.share_fraction * 100.0
+                            ));
+                        }
+                        ui.ctx().copy_text(md);
+                    }
+                });
+            });
             ui.add_space(6.0);
             ui.columns(2, |cols| {
+                let hit_24 = {
+                    let denom = analytics.last_24h.input_tokens + analytics.last_24h.cache_read_tokens;
+                    if denom > 0 {
+                        ((analytics.last_24h.cache_read_tokens as f64 / denom as f64) * 100.0).round() as u32
+                    } else {
+                        0
+                    }
+                };
                 cols[0].group(|ui| {
-                    ui.label(RichText::new("Last 24 Hours").small().color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Last 24h").small().color(p.text_muted));
+                        status_pill(ui, &format!("{hit_24}% cache hit"), p.accent_green);
+                    });
                     ui.label(
                         RichText::new(format!(
-                            "Direct I/O: {}",
+                            "{} direct I/O",
                             format_compact_tokens(analytics.last_24h.direct_io_tokens)
                         ))
-                        .strong(),
+                        .strong()
+                        .size(16.0),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -492,14 +539,27 @@ fn render_models_tab(
                         .color(p.text_muted),
                     );
                 });
+
+                let hit_all = {
+                    let denom = analytics.all_time.input_tokens + analytics.all_time.cache_read_tokens;
+                    if denom > 0 {
+                        ((analytics.all_time.cache_read_tokens as f64 / denom as f64) * 100.0).round() as u32
+                    } else {
+                        0
+                    }
+                };
                 cols[1].group(|ui| {
-                    ui.label(RichText::new("All-Time").small().color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("All-Time").small().color(p.text_muted));
+                        status_pill(ui, &format!("{hit_all}% cache hit"), p.accent_blue);
+                    });
                     ui.label(
                         RichText::new(format!(
-                            "Direct I/O: {}",
+                            "{} direct I/O",
                             format_compact_tokens(analytics.all_time.direct_io_tokens)
                         ))
-                        .strong(),
+                        .strong()
+                        .size(16.0),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -515,9 +575,17 @@ fn render_models_tab(
             });
 
             if !analytics.models.is_empty() {
+                let max_direct = analytics
+                    .models
+                    .iter()
+                    .map(|r| r.direct_io_tokens)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
                 ui.add_space(8.0);
                 ui.label(RichText::new("Top Models").strong());
                 for row in analytics.models.iter().take(10) {
+                    let frac = (row.direct_io_tokens as f32 / max_direct as f32).clamp(0.03, 1.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&row.model).monospace().size(12.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -532,6 +600,8 @@ fn render_models_tab(
                             );
                         });
                     });
+                    ui.add(ProgressBar::new(frac).desired_height(4.0));
+                    ui.add_space(3.0);
                 }
             }
         });
@@ -641,6 +711,53 @@ fn render_customizations_tab(
             ui.add_space(2.0);
         }
     });
+}
+
+fn render_projects_tab(
+    ui: &mut Ui,
+    state: &NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.horizontal(|ui| {
+        ui.heading("Projects");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("+ Add Project Folder").clicked() {
+                *action = Some(SettingsAction::AddProject);
+            }
+        });
+    });
+    ui.label(
+        RichText::new("Registered local workspace directories. Removing a project keeps its conversations under Not In Project.")
+            .color(p.text_muted),
+    );
+    ui.add_space(6.0);
+
+    if state.projects.is_empty() {
+        ui.label(RichText::new("No projects registered yet.").color(p.text_muted));
+        return;
+    }
+
+    for proj in &state.projects {
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&proj.name).strong());
+                    ui.label(RichText::new(&proj.path).monospace().small().color(p.text_muted));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new("Remove").color(p.accent_red))
+                        .clicked()
+                    {
+                        *action = Some(SettingsAction::RemoveProject(proj.id.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+    }
 }
 
 fn render_account_tab(

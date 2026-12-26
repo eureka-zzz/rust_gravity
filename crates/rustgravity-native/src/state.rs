@@ -24,6 +24,7 @@ pub enum SettingsTab {
     Appearance,
     Models,
     Customizations,
+    Projects,
     Account,
     Storage,
     Shortcuts,
@@ -66,6 +67,7 @@ pub enum BgResult {
         result: Result<String, String>,
     },
     PickedProjectFolder(Option<String>),
+    PickedContextFile(Option<String>),
     StatusNotice(String),
 }
 
@@ -104,6 +106,7 @@ pub struct NativeAppState {
 
     // Right panel state (#3: Review diff, Workspace files + preview, Tasks, Artifacts)
     pub right_panel_open: bool,
+    pub overview_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub git_diff: Option<GitDiffSummary>,
     pub diff_file_filter: Option<String>,
@@ -170,6 +173,7 @@ impl NativeAppState {
             renaming_conv_id: None,
             rename_draft: String::new(),
             right_panel_open: false,
+            overview_open: false,
             right_panel_tab: RightPanelTab::Review,
             git_diff: None,
             diff_file_filter: None,
