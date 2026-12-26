@@ -66,8 +66,10 @@ fn parse_table_row(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Renders Markdown while intercepting GFM tables and drawing them with strict per-column word wrapping
-/// so tables NEVER overflow or clip even when the Right Panel is open.
+/// Renders Markdown while intercepting BOTH fenced code blocks (```` ```lang ... ``` ````,
+/// even when indented inside list items) AND GFM tables (`| ... |`) so code blocks always
+/// render cleanly on a new full-width line with a language header + Copy button (1:1 with
+/// `.rg-code-block` in `src/markdown.ts`), and tables always word-wrap with crisp grid dividers.
 fn render_markdown_with_wrapped_tables(
     ui: &mut Ui,
     p: Palette,
@@ -75,8 +77,8 @@ fn render_markdown_with_wrapped_tables(
     text: &str,
     max_w: f32,
 ) {
-    // Zero-allocation fast path when there is no GFM table pipe in this block
-    if !text.contains('|') {
+    // Zero-allocation fast path when there is no GFM table pipe and no fenced code block
+    if !text.contains('|') && !text.contains("```") {
         ui.scope(|ui| {
             ui.set_max_width(max_w);
             ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
@@ -90,7 +92,6 @@ fn render_markdown_with_wrapped_tables(
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
     let mut md_buf = String::new();
-    let mut in_code_fence = false;
 
     let flush_md = |buf: &mut String, ui: &mut Ui, cache: &mut CommonMarkCache| {
         if !buf.trim().is_empty() {
@@ -107,16 +108,42 @@ fn render_markdown_with_wrapped_tables(
 
     while i < lines.len() {
         let line = lines[i];
-        if line.trim_start().starts_with("```") {
-            in_code_fence = !in_code_fence;
-            md_buf.push_str(line);
-            md_buf.push('\n');
+        let trimmed = line.trim_start();
+
+        // Intercept fenced code blocks (including indented blocks inside numbered/bulleted lists)
+        if let Some(after_ticks) = trimmed.strip_prefix("```") {
+            flush_md(&mut md_buf, ui, md_cache);
+            let indent = line.len() - trimmed.len();
+            let lang = after_ticks.trim();
+            let lang_label = if lang.is_empty() { "text" } else { lang };
             i += 1;
+
+            let mut code_lines: Vec<&str> = Vec::new();
+            while i < lines.len() {
+                if lines[i].trim_start().starts_with("```") {
+                    i += 1;
+                    break;
+                }
+                let raw_line = lines[i];
+                // Strip matching list indentation from code block lines
+                let dedented = if indent > 0 && raw_line.len() >= indent && raw_line[..indent].chars().all(|c| c == ' ') {
+                    &raw_line[indent..]
+                } else {
+                    raw_line
+                };
+                code_lines.push(dedented);
+                i += 1;
+            }
+
+            let code_body = code_lines.join("\n");
+            ui.add_space(4.0);
+            render_code_block_card(ui, p, lang_label, &code_body, max_w);
+            ui.add_space(6.0);
             continue;
         }
 
-        if !in_code_fence
-            && line.contains('|')
+        // Intercept GFM tables
+        if line.contains('|')
             && i + 1 < lines.len()
             && is_table_separator_line(lines[i + 1])
         {
@@ -129,6 +156,7 @@ fn render_markdown_with_wrapped_tables(
                 rows.push(parse_table_row(lines[i]));
                 i += 1;
             }
+            ui.add_space(4.0);
             render_wrapped_gfm_table(ui, p, md_cache, &headers, &rows, col_count, max_w);
             ui.add_space(6.0);
             continue;
@@ -140,6 +168,73 @@ fn render_markdown_with_wrapped_tables(
     }
 
     flush_md(&mut md_buf, ui, md_cache);
+}
+
+/// 1:1 Antigravity / RustGravity `.rg-code-block` card:
+/// header bar with language label + Copy button, and clean wrapped monospace body below.
+fn render_code_block_card(
+    ui: &mut Ui,
+    p: Palette,
+    lang: &str,
+    code: &str,
+    max_w: f32,
+) {
+    let block_w = (max_w - 4.0).max(160.0);
+    egui::Frame::none()
+        .fill(p.bg_code)
+        .stroke(Stroke::new(1.0, p.border_card))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_min_width(block_w);
+            ui.set_max_width(block_w);
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+            // Code block header bar (language on left, Copy button on right)
+            egui::Frame::none()
+                .fill(p.bg_pill)
+                .inner_margin(Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(block_w - 20.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(lang)
+                                .small()
+                                .monospace()
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(code.to_string());
+                            }
+                        });
+                    });
+                });
+
+            // Subtle 1px divider between header and code body
+            let (sep_r, _) =
+                ui.allocate_exact_size(egui::vec2(block_w, 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(sep_r, 0.0, p.border_subtle);
+
+            // Wrapped monospace code body (selectable)
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    let inner_w = (block_w - 24.0).max(120.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+                    ui.style_mut().interaction.selectable_labels = true;
+                    ui.add(
+                        Label::new(
+                            RichText::new(code)
+                                .monospace()
+                                .color(p.text_primary),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
 }
 
 fn render_wrapped_gfm_table(
