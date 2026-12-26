@@ -205,6 +205,8 @@ export interface CustomizationSkillItem {
   scope: string;
   estimated_tokens: number;
   excluded?: boolean;
+  dir_name?: string | null;
+  deletable?: boolean;
 }
 
 export interface CustomizationRuleItem {

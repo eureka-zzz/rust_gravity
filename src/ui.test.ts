@@ -793,6 +793,32 @@ describe("RustGravity Antigravity 2.0 UI", () => {
       skills_tokens: 19734,
       mcp_tokens: 11,
       token_budget: 20000,
+      skills: [
+        {
+          name: "code-humanizer",
+          description: "Humanize output",
+          scope: "Global",
+          estimated_tokens: 180,
+          dir_name: "code-humanizer",
+          deletable: true,
+        },
+      ],
+      rules: [],
+      plugins: [
+        {
+          name: "context7",
+          version: "1.0.1",
+          description: "Docs lookup plugin",
+          source: "antigravity-plugins-partners",
+          enabled: false,
+        },
+      ],
+    });
+    client.deleteSkill = vi.fn().mockResolvedValue({
+      rules_tokens: 4639,
+      skills_tokens: 19554,
+      mcp_tokens: 11,
+      token_budget: 20000,
       skills: [],
       rules: [],
       plugins: [
@@ -863,7 +889,17 @@ describe("RustGravity Antigravity 2.0 UI", () => {
     expect(root.textContent).toContain("context7");
     root.querySelector<HTMLButtonElement>("[data-action='toggle-agy-plugin']")!.click();
     await Promise.resolve();
-    expect(client.toggleAgyPlugin).toHaveBeenCalledWith("context7", false);
+    expect(client.toggleAgyPlugin).toHaveBeenCalledWith(
+      "context7",
+      false,
+      "antigravity-plugins-partners",
+    );
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    root.querySelector<HTMLButtonElement>("[data-action='delete-skill']")!.click();
+    await Promise.resolve();
+    expect(client.deleteSkill).toHaveBeenCalledWith("code-humanizer");
+    confirmSpy.mockRestore();
 
     // Models & Quota renders structured Token Analytics table
     root.querySelector<HTMLButtonElement>("[data-settings-tab='models']")!.click();

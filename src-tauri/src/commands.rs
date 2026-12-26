@@ -5,9 +5,10 @@ use crate::agy_cli::{
     toggle_agy_plugin, AgyLoginManager, SleepInhibitorManager,
 };
 use crate::antigravity_sync::{
-    compute_local_token_analytics, discover_gemini_dirs, inspect_conversation_overview,
-    load_brain_transcript_from_dirs, read_brain_item_preview, scan_customizations,
-    summarize_local_token_usage, sync_local_antigravity_state,
+    compute_local_token_analytics, delete_installed_skill, discover_gemini_dirs,
+    inspect_conversation_overview, load_brain_transcript_from_dirs, read_brain_item_preview,
+    scan_customizations, set_plugin_enabled_in_config, summarize_local_token_usage,
+    sync_local_antigravity_state,
 };
 use crate::models::{
     AgyHealth, AppSettings, BootstrapState, ConversationMeta, ConversationOverview,
@@ -425,12 +426,43 @@ pub async fn toggle_agy_plugin_cmd(
     ctx: State<'_, AppContext>,
     plugin_name: String,
     enabled: bool,
+    source: Option<String>,
 ) -> Result<CustomizationsSnapshot, String> {
     let settings = ctx.storage.load_settings()?;
-    toggle_agy_plugin(settings.agy_path.as_deref(), &plugin_name, enabled).await?;
-    tokio::task::spawn_blocking(|| scan_customizations(&discover_gemini_dirs(), true))
-        .await
-        .map_err(|e| format!("Customizations refresh failed: {e}"))
+    let cli_res = toggle_agy_plugin(
+        settings.agy_path.as_deref(),
+        &plugin_name,
+        enabled,
+        source.as_deref(),
+    )
+    .await;
+    let pname_clone = plugin_name.clone();
+    let cfg_res = tokio::task::spawn_blocking(move || {
+        let dirs = discover_gemini_dirs();
+        let updated = set_plugin_enabled_in_config(&dirs, &pname_clone, enabled)?;
+        let snap = scan_customizations(&dirs, true);
+        Ok::<(bool, CustomizationsSnapshot), String>((updated, snap))
+    })
+    .await
+    .map_err(|e| format!("Customizations refresh failed: {e}"))?;
+
+    match (cli_res, cfg_res) {
+        (_, Ok((true, snap))) => Ok(snap),
+        (Ok(_), Ok((false, snap))) => Ok(snap),
+        (Err(cli_err), Ok((false, _))) => Err(cli_err),
+        (_, Err(cfg_err)) => Err(cfg_err),
+    }
+}
+
+#[tauri::command]
+pub async fn delete_skill_cmd(dir_name: String) -> Result<CustomizationsSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        let dirs = discover_gemini_dirs();
+        delete_installed_skill(&dirs, &dir_name)?;
+        Ok::<CustomizationsSnapshot, String>(scan_customizations(&dirs, true))
+    })
+    .await
+    .map_err(|e| format!("Delete skill task failed: {e}"))?
 }
 
 #[tauri::command]

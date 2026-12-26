@@ -2492,15 +2492,50 @@ export async function mountApp(
         case "toggle-agy-plugin": {
           const pname = target.getAttribute("data-plugin-name");
           const curEnabled = target.getAttribute("data-plugin-enabled") === "true";
+          const psource = target.getAttribute("data-plugin-source") || undefined;
           if (pname && client.toggleAgyPlugin) {
+            settingsAux.customizationsStatusText = `${curEnabled ? "Disabling" : "Enabling"} plugin "${pname}"...`;
+            refreshSettingsOnly();
             try {
-              const snap = await client.toggleAgyPlugin(pname, !curEnabled);
+              const snap = await client.toggleAgyPlugin(pname, !curEnabled, psource);
               if (!disposed) {
                 state = { ...state, customizations: snap };
+                settingsAux.customizationsStatusText = `Plugin "${pname}" ${!curEnabled ? "enabled" : "disabled"}.`;
                 refreshSettingsOnly();
+                if (state.overviewOpen && !state.diffDrawerOpen) {
+                  refreshOverviewOnly();
+                }
               }
             } catch (err) {
-              settingsAux.accountStatusText =
+              settingsAux.customizationsStatusText =
+                err instanceof Error ? err.message : String(err);
+              refreshSettingsOnly();
+            }
+          }
+          break;
+        }
+        case "delete-skill": {
+          const skillDir = target.getAttribute("data-skill-dir");
+          const skillName = target.getAttribute("data-skill-name") || skillDir || "";
+          if (skillDir && client.deleteSkill) {
+            const ok = window.confirm(
+              `Delete installed skill "${skillName}"? This permanently removes its folder from ~/.gemini/config/skills.`,
+            );
+            if (!ok) break;
+            settingsAux.customizationsStatusText = `Deleting skill "${skillName}"...`;
+            refreshSettingsOnly();
+            try {
+              const snap = await client.deleteSkill(skillDir);
+              if (!disposed) {
+                state = { ...state, customizations: snap };
+                settingsAux.customizationsStatusText = `Deleted skill "${skillName}".`;
+                refreshSettingsOnly();
+                if (state.overviewOpen && !state.diffDrawerOpen) {
+                  refreshOverviewOnly();
+                }
+              }
+            } catch (err) {
+              settingsAux.customizationsStatusText =
                 err instanceof Error ? err.message : String(err);
               refreshSettingsOnly();
             }

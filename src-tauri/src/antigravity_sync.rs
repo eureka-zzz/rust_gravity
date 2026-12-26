@@ -986,8 +986,113 @@ fn collect_skills_from_root(
             scope: scope.to_string(),
             estimated_tokens: est,
             excluded: false,
+            dir_name: Some(fallback_name.to_string()),
+            deletable: scope == "Global",
         });
     }
+}
+
+pub fn set_plugin_enabled_in_config(
+    gemini_dirs: &[PathBuf],
+    plugin_name: &str,
+    enabled: bool,
+) -> Result<bool, String> {
+    let trimmed = plugin_name.trim();
+    if trimmed.is_empty() {
+        return Err("Plugin name cannot be empty".to_string());
+    }
+    let mut updated_any = false;
+    for dir in gemini_dirs {
+        let cfg_path = dir.join("config").join("config.json");
+        let Ok(bytes) = fs::read(&cfg_path) else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(plugin_map) = val.get_mut("plugins").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let matched_key = if plugin_map.contains_key(trimmed) {
+            Some(trimmed.to_string())
+        } else {
+            plugin_map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(trimmed))
+                .cloned()
+        };
+        let Some(key) = matched_key else {
+            continue;
+        };
+        if let Some(entry) = plugin_map.get_mut(&key).and_then(Value::as_object_mut) {
+            entry.insert("enabled".to_string(), Value::Bool(enabled));
+        } else {
+            let mut obj = serde_json::Map::new();
+            obj.insert("enabled".to_string(), Value::Bool(enabled));
+            plugin_map.insert(key, Value::Object(obj));
+        }
+        let serialized = serde_json::to_vec_pretty(&val)
+            .map_err(|e| format!("Failed serializing {}: {e}", cfg_path.display()))?;
+        let tmp_path = cfg_path.with_extension(format!("json.tmp.{}", now_ms()));
+        fs::write(&tmp_path, serialized)
+            .map_err(|e| format!("Failed writing temp config {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &cfg_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed updating {}: {e}", cfg_path.display())
+        })?;
+        updated_any = true;
+    }
+    if updated_any {
+        if let Ok(mut guard) = customizations_cache().lock() {
+            *guard = None;
+        }
+    }
+    Ok(updated_any)
+}
+
+pub fn delete_installed_skill(gemini_dirs: &[PathBuf], dir_name: &str) -> Result<(), String> {
+    let trimmed = dir_name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(format!("Invalid skill directory name: {dir_name}"));
+    }
+    let mut removed_any = false;
+    for dir in gemini_dirs {
+        let skills_root = dir.join("config").join("skills");
+        if !skills_root.is_dir() {
+            continue;
+        }
+        let candidate = skills_root.join(trimmed);
+        if !candidate.is_dir() || !candidate.join("SKILL.md").is_file() {
+            continue;
+        }
+        let canon_root = fs::canonicalize(&skills_root)
+            .map_err(|e| format!("Failed resolving skills root: {e}"))?;
+        let canon_target = fs::canonicalize(&candidate)
+            .map_err(|e| format!("Failed resolving skill directory: {e}"))?;
+        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+            return Err("Refusing to delete path outside ~/.gemini/config/skills".to_string());
+        }
+        fs::remove_dir_all(&canon_target)
+            .map_err(|e| format!("Failed removing skill '{}': {e}", trimmed))?;
+        removed_any = true;
+    }
+    if !removed_any {
+        return Err(format!(
+            "Installed global skill '{}' was not found in ~/.gemini/config/skills",
+            trimmed
+        ));
+    }
+    if let Ok(mut guard) = customizations_cache().lock() {
+        *guard = None;
+    }
+    Ok(())
 }
 
 pub fn scan_customizations(

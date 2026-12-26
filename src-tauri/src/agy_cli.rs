@@ -210,6 +210,7 @@ pub fn locate_agy_binary(explicit_path: Option<&str>) -> Option<PathBuf> {
     }
     if cfg!(windows) {
         if let Some(local_app) = dirs::data_local_dir() {
+            well_known.push(local_app.join("agy").join("bin").join("agy.exe"));
             well_known.push(local_app.join("Programs").join("agy").join("agy.exe"));
         }
     } else {
@@ -773,6 +774,64 @@ async fn detect_local_display_name(fallback_email: Option<&str>) -> Option<Strin
     None
 }
 
+enum LoginStatusProbe {
+    SignedIn(String),
+    SignedOut(String),
+    TransientError(String),
+}
+
+fn is_explicit_signed_out(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("signed out")
+        || lower.contains("logged out")
+        || lower.contains("no credentials")
+        || lower.contains("invalid_grant")
+        || lower.contains("token has been expired or revoked")
+        || lower.contains("revoked")
+}
+
+fn is_timeout_or_transient_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection reset")
+        || lower.contains("temporary failure")
+        || lower.contains("deadline exceeded")
+}
+
+async fn probe_login_status_with_refresh(bin_path: &Path) -> LoginStatusProbe {
+    match run_agy_short(bin_path, &["login", "--status"], 25).await {
+        Ok(out) => LoginStatusProbe::SignedIn(out),
+        Err(err) => {
+            if is_explicit_signed_out(&err) {
+                return LoginStatusProbe::SignedOut(err);
+            }
+            // When Google OAuth access_token hits its ~1h boundary, `agy login --status`
+            // can time out or return a transient auth error before token refresh finishes.
+            // Trigger an authenticated command (`agy models`) to force refresh, then re-probe.
+            if !is_timeout_or_transient_error(&err) {
+                let _ = run_agy_short(bin_path, &["models"], 20).await;
+            }
+            match run_agy_short(bin_path, &["login", "--status"], 25).await {
+                Ok(out) => LoginStatusProbe::SignedIn(out),
+                Err(retry_err) => {
+                    if is_explicit_signed_out(&retry_err) {
+                        LoginStatusProbe::SignedOut(retry_err)
+                    } else if is_timeout_or_transient_error(&retry_err)
+                        || is_timeout_or_transient_error(&err)
+                    {
+                        LoginStatusProbe::TransientError(retry_err)
+                    } else {
+                        LoginStatusProbe::SignedOut(retry_err)
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub async fn check_agy_health_with_cache(
     explicit_path: Option<&str>,
     cache_dir: Option<&Path>,
@@ -780,9 +839,9 @@ pub async fn check_agy_health_with_cache(
     let mut fast = check_agy_health_fast(explicit_path);
     if let Some(ref bin_str) = fast.binary_path {
         let bin_path = Path::new(bin_str);
-        fast.version = run_agy_short(bin_path, &["--version"], 5).await.ok();
-        match run_agy_short(bin_path, &["login", "--status"], 8).await {
-            Ok(status_out) => {
+        fast.version = run_agy_short(bin_path, &["--version"], 10).await.ok();
+        match probe_login_status_with_refresh(bin_path).await {
+            LoginStatusProbe::SignedIn(status_out) => {
                 fast.authenticated = true;
                 let oauth_tokens = read_local_oauth_tokens();
                 let mut email = parse_email_from_cli_output(&status_out)
@@ -871,10 +930,52 @@ pub async fn check_agy_health_with_cache(
                 if fast.detected_name.is_none() {
                     fast.detected_name = detect_local_display_name(email.as_deref()).await;
                 }
+                if let (Some(dir), Some(em)) = (cache_dir, email.as_deref()) {
+                    let needs_seed = cached.as_ref().map_or(true, |c| {
+                        !c.email.eq_ignore_ascii_case(em)
+                    });
+                    if needs_seed {
+                        write_google_profile_cache(
+                            dir,
+                            &CachedGoogleProfile {
+                                email: em.to_string(),
+                                name: fast.detected_name.clone(),
+                                picture_url: None,
+                                avatar_data_url: fast.avatar_url.clone(),
+                                fetched_at_ms: now_ms(),
+                            },
+                        );
+                    }
+                }
                 fast.account_email = email;
                 fast.plan_label = Some("Google Antigravity (Google OAuth)".to_string());
             }
-            Err(_) => {
+            LoginStatusProbe::TransientError(_) => {
+                // Do not falsely log the user out on timeout / transient refresh delay if we have
+                // prior local session evidence (cached profile or local OAuth token).
+                let has_cached_profile = cache_dir
+                    .and_then(read_google_profile_cache)
+                    .is_some_and(|c| !c.email.is_empty());
+                let has_local_oauth = !read_local_oauth_tokens().is_empty();
+                if has_cached_profile || has_local_oauth {
+                    fast.authenticated = true;
+                    if let Some(dir) = cache_dir {
+                        enrich_health_from_profile_cache(&mut fast, dir);
+                    }
+                    if fast.detected_name.is_none() {
+                        fast.detected_name =
+                            detect_local_display_name(fast.account_email.as_deref()).await;
+                    }
+                    fast.plan_label = Some("Google Antigravity (Google OAuth)".to_string());
+                } else {
+                    fast.authenticated = false;
+                    fast.account_email = None;
+                    fast.avatar_url = None;
+                    fast.plan_label = None;
+                    fast.detected_name = detect_local_display_name(None).await;
+                }
+            }
+            LoginStatusProbe::SignedOut(_) => {
                 fast.authenticated = false;
                 fast.account_email = None;
                 fast.avatar_url = None;
@@ -901,6 +1002,7 @@ pub async fn toggle_agy_plugin(
     explicit_path: Option<&str>,
     plugin_name: &str,
     enabled: bool,
+    marketplace: Option<&str>,
 ) -> Result<String, String> {
     let trimmed = plugin_name.trim();
     if trimmed.is_empty()
@@ -913,7 +1015,28 @@ pub async fn toggle_agy_plugin(
     let bin = locate_agy_binary(explicit_path)
         .ok_or_else(|| "Antigravity CLI (agy) binary not found".to_string())?;
     let verb = if enabled { "enable" } else { "disable" };
-    run_agy_short(&bin, &["plugin", verb, trimmed], 15).await
+    match run_agy_short(&bin, &["plugin", verb, trimmed], 15).await {
+        Ok(out) => Ok(out),
+        Err(first_err) => {
+            if let Some(mkt) = marketplace
+                .map(str::trim)
+                .filter(|m| {
+                    !m.is_empty()
+                        && !m.eq_ignore_ascii_case("global")
+                        && !trimmed.contains('@')
+                        && m.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                })
+            {
+                let qualified = format!("{trimmed}@{mkt}");
+                run_agy_short(&bin, &["plugin", verb, &qualified], 15)
+                    .await
+                    .map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1597,8 +1720,8 @@ fn main() {
 
     #[tokio::test]
     async fn test_toggle_agy_plugin_rejects_unsafe_names() {
-        assert!(toggle_agy_plugin(None, "bad name; rm -rf", true).await.is_err());
-        assert!(toggle_agy_plugin(None, "", false).await.is_err());
+        assert!(toggle_agy_plugin(None, "bad name; rm -rf", true, None).await.is_err());
+        assert!(toggle_agy_plugin(None, "", false, None).await.is_err());
     }
 
     #[test]
@@ -1628,5 +1751,17 @@ fn main() {
         assert!(validate_remote_device_name("--bad-flag").is_err());
         assert!(validate_remote_device_name("bad name").is_err());
         assert!(validate_remote_device_name("").is_err());
+    }
+
+    #[test]
+    fn test_login_status_error_classification() {
+        assert!(is_explicit_signed_out("agy [\"login\", \"--status\"] failed: Not signed in."));
+        assert!(is_explicit_signed_out("invalid_grant: Token has been expired or revoked."));
+        assert!(!is_explicit_signed_out("agy [\"login\", \"--status\"] timed out after 25s"));
+        assert!(!is_explicit_signed_out("401 UNAUTHENTICATED: access token expired"));
+
+        assert!(is_timeout_or_transient_error("agy [\"login\", \"--status\"] timed out after 25s"));
+        assert!(is_timeout_or_transient_error("deadline exceeded"));
+        assert!(!is_timeout_or_transient_error("Not signed in"));
     }
 }

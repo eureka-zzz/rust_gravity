@@ -105,6 +105,7 @@ pub fn run() {
             commands::get_token_analytics_cmd,
             commands::get_customizations_cmd,
             commands::toggle_agy_plugin_cmd,
+            commands::delete_skill_cmd,
             commands::clear_local_caches_cmd,
             commands::get_conversation_overview_cmd,
             commands::read_conversation_brain_item_cmd,

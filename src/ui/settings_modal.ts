@@ -21,6 +21,7 @@ export interface SettingsAuxOutput {
   usageLoading?: boolean;
   maintenanceText: string;
   accountStatusText?: string;
+  customizationsStatusText?: string;
   remoteUrlCopied?: boolean;
   remoteError?: string;
   remoteStatusText?: string;
@@ -659,7 +660,10 @@ function renderBrowserTab(state: AppState): string {
   `;
 }
 
-function renderConversationsTab(state: AppState): string {
+function renderConversationsTab(
+  state: AppState,
+  aux: SettingsAuxOutput,
+): string {
   const c = state.customizations;
   if (!c) {
     return `
@@ -737,6 +741,11 @@ function renderConversationsTab(state: AppState): string {
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:14px 0 8px">
       <div style="font-weight:600;font-size:12.5px">Plugins (${c.plugins.length})</div>
     </div>
+    ${
+      aux.customizationsStatusText
+        ? `<div class="rg-status-banner" style="margin-bottom:8px;font-size:12px;color:var(--text-secondary)">${escapeHtml(aux.customizationsStatusText)}</div>`
+        : ""
+    }
     <div class="rg-settings-group">
       ${
         c.plugins.length > 0
@@ -755,7 +764,7 @@ function renderConversationsTab(state: AppState): string {
             ${renderSwitch(
               p.enabled,
               "toggle-agy-plugin",
-              `data-plugin-name="${escapeHtml(p.name)}" data-plugin-enabled="${p.enabled ? "true" : "false"}"`,
+              `data-plugin-name="${escapeHtml(p.name)}" data-plugin-enabled="${p.enabled ? "true" : "false"}" data-plugin-source="${escapeHtml(p.source)}"`,
               `Toggle plugin ${p.name}`,
             )}
           </div>
@@ -816,7 +825,14 @@ function renderConversationsTab(state: AppState): string {
               </div>
               <div style="font-size:11.5px;color:var(--text-muted)">${escapeHtml(sk.description)}</div>
             </div>
-            <span style="font-size:11px;color:var(--text-muted);flex-shrink:0">${escapeHtml(formatTokenCount(sk.estimated_tokens))} tok</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+              <span style="font-size:11px;color:var(--text-muted)">${escapeHtml(formatTokenCount(sk.estimated_tokens))} tok</span>
+              ${
+                sk.deletable && sk.dir_name
+                  ? `<button type="button" class="rg-mini-btn rg-danger-hover" data-action="delete-skill" data-skill-dir="${escapeHtml(sk.dir_name)}" data-skill-name="${escapeHtml(sk.name)}" title="Delete installed skill" aria-label="Delete skill ${escapeHtml(sk.name)}">${ICONS.trash}</button>`
+                  : ""
+              }
+            </div>
           </div>
         `,
               )
@@ -1052,7 +1068,7 @@ export function renderSettingsModalHtml(
       contentHtml = renderBrowserTab(state);
       break;
     case "conversations":
-      contentHtml = renderConversationsTab(state);
+      contentHtml = renderConversationsTab(state, aux);
       break;
     case "projects":
       contentHtml = renderProjectsTab(state);

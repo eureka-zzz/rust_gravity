@@ -77,7 +77,9 @@ export interface ApiClient {
   toggleAgyPlugin?(
     pluginName: string,
     enabled: boolean,
+    source?: string,
   ): Promise<CustomizationsSnapshot>;
+  deleteSkill?(dirName: string): Promise<CustomizationsSnapshot>;
   clearLocalCaches?(): Promise<void>;
   getConversationOverview?(localId: string): Promise<ConversationOverview>;
   readConversationBrainItem?(
@@ -199,11 +201,14 @@ export function createTauriApiClient(): ApiClient {
       invoke<CustomizationsSnapshot>("get_customizations_cmd", {
         forceRefresh: forceRefresh ?? false,
       }),
-    toggleAgyPlugin: (pluginName, enabled) =>
+    toggleAgyPlugin: (pluginName, enabled, source) =>
       invoke<CustomizationsSnapshot>("toggle_agy_plugin_cmd", {
         pluginName,
         enabled,
+        source: source ?? null,
       }),
+    deleteSkill: (dirName) =>
+      invoke<CustomizationsSnapshot>("delete_skill_cmd", { dirName }),
     clearLocalCaches: () => invoke<void>("clear_local_caches_cmd"),
     getConversationOverview: (localId) =>
       invoke<ConversationOverview>("get_conversation_overview_cmd", {

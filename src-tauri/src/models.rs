@@ -391,6 +391,10 @@ pub struct CustomizationSkillItem {
     pub estimated_tokens: usize,
     #[serde(default)]
     pub excluded: bool,
+    #[serde(default)]
+    pub dir_name: Option<String>,
+    #[serde(default)]
+    pub deletable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
