@@ -420,9 +420,7 @@ pub fn render_composer(
     let mut trigger_clicked_this_frame = false;
 
     egui::TopBottomPanel::bottom("rg_composer_panel")
-        .resizable(true)
-        .default_height(142.0)
-        .min_height(114.0)
+        .resizable(false)
         .frame(
             egui::Frame::none()
                 .fill(p.bg_canvas)

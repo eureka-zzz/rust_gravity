@@ -23,6 +23,31 @@ pub enum ChatAction {
     Overview(OverviewAction),
 }
 
+/// Splits `[Attached image: <path>]` lines out of a user message for clean UI rendering
+/// while keeping the underlying prompt sent to `agy` untouched.
+fn split_user_attachments(raw: &str) -> (Vec<(String, String)>, String) {
+    let mut attachments: Vec<(String, String)> = Vec::new();
+    let mut body_lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("[Attached image:")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let full_path = inner.trim().to_string();
+            let filename = std::path::Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| full_path.clone());
+            attachments.push((filename, full_path));
+        } else {
+            body_lines.push(line);
+        }
+    }
+    (attachments, body_lines.join("\n").trim().to_string())
+}
+
 fn is_table_separator_line(line: &str) -> bool {
     let t = line.trim();
     if !t.contains('|') || !t.contains('-') {
@@ -466,13 +491,55 @@ pub fn render_chat_area(
                                                 let inner_w = (bubble_max - 28.0).max(120.0);
                                                 ui.set_max_width(inner_w);
                                                 ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-                                                render_markdown_with_wrapped_tables(
-                                                    ui,
-                                                    p,
-                                                    md_cache,
-                                                    &turn.user_text,
-                                                    inner_w,
-                                                );
+                                                let (attached_files, clean_body) =
+                                                    split_user_attachments(&turn.user_text);
+                                                if !attached_files.is_empty() {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for (fname, full_path) in &attached_files {
+                                                            let bg = Color32::from_rgba_unmultiplied(
+                                                                p.accent_blue.r(),
+                                                                p.accent_blue.g(),
+                                                                p.accent_blue.b(),
+                                                                42,
+                                                            );
+                                                            let stroke_c =
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    p.accent_blue.r(),
+                                                                    p.accent_blue.g(),
+                                                                    p.accent_blue.b(),
+                                                                    120,
+                                                                );
+                                                            egui::Frame::none()
+                                                                .fill(bg)
+                                                                .stroke(Stroke::new(1.0, stroke_c))
+                                                                .rounding(Rounding::same(6.0))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    8.0, 3.0,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(fname)
+                                                                            .small()
+                                                                            .strong()
+                                                                            .color(p.accent_blue),
+                                                                    )
+                                                                    .on_hover_text(full_path);
+                                                                });
+                                                        }
+                                                    });
+                                                    if !clean_body.is_empty() {
+                                                        ui.add_space(6.0);
+                                                    }
+                                                }
+                                                if !clean_body.is_empty() {
+                                                    render_markdown_with_wrapped_tables(
+                                                        ui,
+                                                        p,
+                                                        md_cache,
+                                                        &clean_body,
+                                                        inner_w,
+                                                    );
+                                                }
                                             });
                                         });
                                     ui.add_space(10.0);
