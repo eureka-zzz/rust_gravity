@@ -39,6 +39,14 @@ pub enum SettingsTab {
     About,
 }
 
+pub struct AttachedImage {
+    pub path: String,
+    pub filename: String,
+    pub width: usize,
+    pub height: usize,
+    pub texture: Option<egui::TextureHandle>,
+}
+
 pub enum BgResult {
     Synced {
         projects: Vec<Project>,
@@ -107,6 +115,7 @@ pub struct NativeAppState {
     pub sidebar_search: String,
     pub collapsed_projects: HashSet<String>,
     pub draft_text: String,
+    pub attached_images: Vec<AttachedImage>,
     pub composer_popup: ComposerPopup,
     pub model_hover_submenu: Option<String>,
     pub conv_menu_open: bool,
@@ -181,6 +190,7 @@ impl NativeAppState {
             sidebar_search: String::new(),
             collapsed_projects: HashSet::new(),
             draft_text: String::new(),
+            attached_images: Vec::new(),
             composer_popup: ComposerPopup::None,
             model_hover_submenu: None,
             conv_menu_open: false,

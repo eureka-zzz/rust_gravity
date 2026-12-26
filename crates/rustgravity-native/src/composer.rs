@@ -63,6 +63,8 @@ pub enum ComposerAction {
     OpenUsageView,
     PickContextFile,
     AddProjectFolder,
+    PasteClipboardImage,
+    RemoveAttachedImage(usize),
 }
 
 /// Realtime in-place text formatting directly inside the message input (no separate preview box):
@@ -473,6 +475,66 @@ pub fn render_composer(
                         }
                     }
 
+                    // Attached images thumbnail bar (pasted via Ctrl+V or drag-and-drop)
+                    if !state.attached_images.is_empty() {
+                        let mut remove_idx: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, img) in state.attached_images.iter().enumerate() {
+                                egui::Frame::none()
+                                    .fill(p.bg_elevated)
+                                    .stroke(Stroke::new(1.0, p.border_card))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(6.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if let Some(tex) = &img.texture {
+                                                let aspect = if img.height > 0 {
+                                                    (img.width as f32 / img.height as f32)
+                                                        .clamp(0.5, 2.2)
+                                                } else {
+                                                    1.0
+                                                };
+                                                let h = 34.0;
+                                                let w = (h * aspect).min(68.0);
+                                                ui.add(
+                                                    egui::Image::new((tex.id(), Vec2::new(w, h)))
+                                                        .rounding(Rounding::same(4.0)),
+                                                );
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(&img.filename)
+                                                        .small()
+                                                        .color(p.text_primary),
+                                                );
+                                                if img.width > 0 && img.height > 0 {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}x{}",
+                                                            img.width, img.height
+                                                        ))
+                                                        .small()
+                                                        .color(p.text_muted),
+                                                    );
+                                                }
+                                            });
+                                            if ui
+                                                .small_button("x")
+                                                .on_hover_text("Remove image")
+                                                .clicked()
+                                            {
+                                                remove_idx = Some(idx);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                        if let Some(idx) = remove_idx {
+                            action = Some(ComposerAction::RemoveAttachedImage(idx));
+                        }
+                        ui.add_space(4.0);
+                    }
+
                     // Elevated floating pill box
                     let pill_resp = composer_pill_frame(p).show(ui, |ui| {
                         let placeholder = match state.settings.send_key {
@@ -498,6 +560,18 @@ pub fn render_composer(
                             *focus_composer_next = false;
                         }
                         if resp.has_focus() {
+                            // Detect Ctrl+V with image on clipboard (when no text Paste event fired)
+                            let paste_key =
+                                ui.input(|i| i.modifiers.command && i.key_pressed(Key::V));
+                            let had_text_paste = ui.input(|i| {
+                                i.events
+                                    .iter()
+                                    .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()))
+                            });
+                            if paste_key && !had_text_paste {
+                                action = Some(ComposerAction::PasteClipboardImage);
+                            }
+
                             let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
                             let shift = ui.input(|i| i.modifiers.shift);
                             let cmd = ui.input(|i| i.modifiers.command);

@@ -12,5 +12,7 @@ eframe = "0.30"
 egui = "0.30"
 egui_commonmark = { version = "0.19", features = ["better_syntax_highlighting"] }
 qrcode = { version = "0.14", default-features = false }
+arboard = "3"
+png = "0.17"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 rfd = "0.15"

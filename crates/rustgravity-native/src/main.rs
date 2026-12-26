@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod attachments;
 mod chat;
 mod composer;
 mod overview_panel;
@@ -8,6 +9,8 @@ mod settings_modal;
 mod sidebar;
 mod state;
 mod theme;
+
+use crate::attachments::{attach_dropped_image_file, is_image_path, try_paste_clipboard_image};
 
 use crate::chat::{render_chat_area, ChatAction};
 use crate::composer::{render_composer, ComposerAction};
@@ -586,8 +589,9 @@ impl RustGravityNativeApp {
 
     fn handle_send_or_stop(&mut self) {
         let trimmed = self.state.draft_text.trim().to_string();
+        let has_images = !self.state.attached_images.is_empty();
         if let Some(cid) = self.state.active_conv_id.clone() {
-            if self.state.is_conv_busy(&cid) && trimmed.is_empty() {
+            if self.state.is_conv_busy(&cid) && trimmed.is_empty() && !has_images {
                 let sessions = self.sessions.clone();
                 self.rt.spawn(async move {
                     let _ = sessions.stop_active(&cid).await;
@@ -595,11 +599,12 @@ impl RustGravityNativeApp {
                 return;
             }
         }
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && !has_images {
             return;
         }
         if trimmed == "/clear" {
             self.state.draft_text.clear();
+            self.state.attached_images.clear();
             self.create_conversation_for_project(self.state.active_project_id.clone());
             return;
         }
@@ -610,6 +615,21 @@ impl RustGravityNativeApp {
             self.refresh_usage_and_analytics_async();
             return;
         }
+
+        let attached = std::mem::take(&mut self.state.attached_images);
+        let final_prompt = if attached.is_empty() {
+            trimmed
+        } else {
+            let mut prefix = String::new();
+            for img in &attached {
+                prefix.push_str(&format!("[Attached image: {}]\n", img.path));
+            }
+            if trimmed.is_empty() {
+                format!("{prefix}Please inspect the attached image(s).")
+            } else {
+                format!("{prefix}{trimmed}")
+            }
+        };
 
         self.state.draft_text.clear();
         let Some(conv_id) = self.state.active_conv_id.clone().or_else(|| {
@@ -623,11 +643,11 @@ impl RustGravityNativeApp {
                 .queued_prompts_by_conv
                 .entry(conv_id)
                 .or_default()
-                .push_back(trimmed);
+                .push_back(final_prompt);
             return;
         }
 
-        self.dispatch_prompt(conv_id, trimmed, None);
+        self.dispatch_prompt(conv_id, final_prompt, None);
     }
 
     fn open_right_panel_tab(&mut self, tab: RightPanelTab) {
@@ -1172,6 +1192,28 @@ impl eframe::App for RustGravityNativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_channels();
         self.handle_shortcuts(ctx);
+
+        // Handle drag-and-drop images/files directly onto the window
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                if is_image_path(&path) {
+                    let img = attach_dropped_image_file(ctx, &path);
+                    self.state.attached_images.push(img);
+                    self.focus_composer_next = true;
+                } else {
+                    let s = path.to_string_lossy().replace('\\', "/");
+                    if !self.state.draft_text.is_empty() && !self.state.draft_text.ends_with(' ') {
+                        self.state.draft_text.push(' ');
+                    }
+                    self.state.draft_text.push('@');
+                    self.state.draft_text.push_str(&s);
+                    self.state.draft_text.push(' ');
+                    self.focus_composer_next = true;
+                }
+            }
+        }
+
         let p = self.state.palette;
 
         // Top 28px Menubar (matches `.rg-menubar` in `src/main.ts` & `app.css`)
@@ -1325,6 +1367,23 @@ impl eframe::App for RustGravityNativeApp {
                 }
                 ComposerAction::PickContextFile => self.spawn_pick_context_file(),
                 ComposerAction::AddProjectFolder => self.spawn_pick_project_folder(),
+                ComposerAction::PasteClipboardImage => {
+                    match try_paste_clipboard_image(ctx, self.storage.root_dir()) {
+                        Ok(Some(img)) => {
+                            self.state.attached_images.push(img);
+                            self.focus_composer_next = true;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.state.status_banner = Some(e);
+                        }
+                    }
+                }
+                ComposerAction::RemoveAttachedImage(idx) => {
+                    if idx < self.state.attached_images.len() {
+                        self.state.attached_images.remove(idx);
+                    }
+                }
             }
         }
 
