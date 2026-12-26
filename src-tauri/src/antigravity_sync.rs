@@ -358,8 +358,6 @@ pub fn collect_from_gemini_dir(
             });
         }
     }
-    projects_out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-
     let valid_proj_ids: std::collections::HashSet<&str> =
         projects_out.iter().map(|p| p.id.as_str()).collect();
 
@@ -377,7 +375,39 @@ pub fn collect_from_gemini_dir(
         }
         convs_out.push(meta);
     }
-    convs_out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    convs_out.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+    });
+
+    let mut latest_by_proj: HashMap<&str, u64> = HashMap::new();
+    for c in &convs_out {
+        if let Some(pid) = c.project_id.as_deref() {
+            let ts = if c.updated_at_ms > 0 {
+                c.updated_at_ms
+            } else {
+                c.created_at_ms
+            };
+            let entry = latest_by_proj.entry(pid).or_insert(0);
+            if ts > *entry {
+                *entry = ts;
+            }
+        }
+    }
+    projects_out.sort_by(|a, b| {
+        let ta = latest_by_proj
+            .get(a.id.as_str())
+            .copied()
+            .unwrap_or(a.created_at_ms);
+        let tb = latest_by_proj
+            .get(b.id.as_str())
+            .copied()
+            .unwrap_or(b.created_at_ms);
+        tb.cmp(&ta)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
     (projects_out, convs_out)
 }
 

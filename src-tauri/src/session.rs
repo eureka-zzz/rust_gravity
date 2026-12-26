@@ -4,6 +4,7 @@ use crate::models::{
 };
 use crate::protocol::{build_session_args, format_user_turn_ndjson, parse_agy_line, ParsedAgyEvent};
 use crate::storage::{now_ms, Storage};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,7 @@ use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_WARM_SESSIONS: usize = 4;
 
 pub type EventSink = Arc<dyn Fn(FrontendStreamEvent) + Send + Sync>;
 
@@ -51,7 +53,7 @@ struct WarmProcess {
 pub struct SessionManager {
     storage: Arc<Storage>,
     sink: EventSink,
-    warm: Arc<Mutex<Option<WarmProcess>>>,
+    warm_pool: Arc<Mutex<HashMap<String, WarmProcess>>>,
 }
 
 fn derive_auto_title(prompt: &str) -> String {
@@ -88,14 +90,14 @@ impl SessionManager {
         Self {
             storage,
             sink,
-            warm: Arc::new(Mutex::new(None)),
+            warm_pool: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub async fn active_pid(&self, local_id: &str) -> Option<u32> {
-        let guard = self.warm.lock().await;
-        let wp = guard.as_ref()?;
-        if wp.key.local_id == local_id && wp.alive.load(Ordering::SeqCst) {
+        let guard = self.warm_pool.lock().await;
+        let wp = guard.get(local_id)?;
+        if wp.alive.load(Ordering::SeqCst) {
             Some(wp.pid)
         } else {
             None
@@ -104,16 +106,8 @@ impl SessionManager {
 
     pub async fn stop_active(&self, local_id: &str) -> Result<(), String> {
         let maybe_proc = {
-            let mut guard = self.warm.lock().await;
-            if guard
-                .as_ref()
-                .map(|w| w.key.local_id == local_id)
-                .unwrap_or(false)
-            {
-                guard.take()
-            } else {
-                None
-            }
+            let mut guard = self.warm_pool.lock().await;
+            guard.remove(local_id)
         };
 
         if let Some(wp) = maybe_proc {
@@ -123,13 +117,55 @@ impl SessionManager {
     }
 
     pub async fn shutdown_all(&self) {
-        let maybe_proc = {
-            let mut guard = self.warm.lock().await;
-            guard.take()
+        let procs: Vec<WarmProcess> = {
+            let mut guard = self.warm_pool.lock().await;
+            guard.drain().map(|(_, wp)| wp).collect()
         };
-        if let Some(wp) = maybe_proc {
+        for wp in procs {
             Self::terminate_warm(wp, true).await;
         }
+    }
+
+    async fn collect_evictions_for_capacity(
+        pool: &mut HashMap<String, WarmProcess>,
+        reserve_slot: usize,
+    ) -> Vec<WarmProcess> {
+        let mut evicted = Vec::new();
+        let dead_keys: Vec<String> = pool
+            .iter()
+            .filter(|(_, wp)| !wp.alive.load(Ordering::SeqCst) || wp.stdin.is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in dead_keys {
+            if let Some(wp) = pool.remove(&k) {
+                evicted.push(wp);
+            }
+        }
+
+        while pool.len() + reserve_slot > MAX_WARM_SESSIONS {
+            let mut oldest_idle: Option<(String, Instant)> = None;
+            for (k, wp) in pool.iter() {
+                if wp.active_turn.lock().await.is_some() {
+                    continue;
+                }
+                let ts = wp
+                    .last_activity
+                    .lock()
+                    .map(|t| *t)
+                    .unwrap_or_else(|_| Instant::now());
+                match &oldest_idle {
+                    Some((_, best_ts)) if ts >= *best_ts => {}
+                    _ => oldest_idle = Some((k.clone(), ts)),
+                }
+            }
+            let Some((evict_key, _)) = oldest_idle else {
+                break;
+            };
+            if let Some(wp) = pool.remove(&evict_key) {
+                evicted.push(wp);
+            }
+        }
+        evicted
     }
 
     async fn terminate_warm(mut wp: WarmProcess, mark_cancelled: bool) {
@@ -201,8 +237,8 @@ impl SessionManager {
             return Ok(());
         };
 
-        let mut guard = self.warm.lock().await;
-        if let Some(existing) = guard.as_ref() {
+        let mut guard = self.warm_pool.lock().await;
+        if let Some(existing) = guard.get(&local_id) {
             if existing.alive.load(Ordering::SeqCst)
                 && existing.stdin.is_some()
                 && (existing.key == desired_key || existing.active_turn.lock().await.is_some())
@@ -210,8 +246,15 @@ impl SessionManager {
                 return Ok(());
             }
         }
-        if let Some(old) = guard.take() {
+        if let Some(old) = guard.remove(&local_id) {
             Self::terminate_warm(old, true).await;
+        }
+        let evicted = Self::collect_evictions_for_capacity(&mut guard, 1).await;
+        for old in evicted {
+            Self::terminate_warm(old, true).await;
+        }
+        if guard.len() >= MAX_WARM_SESSIONS {
+            return Ok(());
         }
         let fresh_agy_conv_id = self
             .storage
@@ -221,7 +264,7 @@ impl SessionManager {
         let wp = self
             .spawn_warm_process(&agy_bin, desired_key, fresh_agy_conv_id.as_deref())
             .await?;
-        *guard = Some(wp);
+        guard.insert(local_id, wp);
         Ok(())
     }
 
@@ -240,10 +283,10 @@ impl SessionManager {
         let (agy_bin, mut conv, desired_key) =
             self.prepare_session_target(&local_id, mode_override)?;
 
-        // Acquire warm lock BEFORE mutating transcript so busy rejections never leave orphan turns
-        let mut guard = self.warm.lock().await;
+        // Acquire warm pool lock BEFORE mutating transcript so busy rejections never leave orphan turns
+        let mut guard = self.warm_pool.lock().await;
 
-        let need_spawn = match guard.as_ref() {
+        let need_spawn = match guard.get(&local_id) {
             Some(existing) => {
                 !existing.alive.load(Ordering::SeqCst)
                     || existing.key != desired_key
@@ -253,13 +296,13 @@ impl SessionManager {
         };
 
         if !need_spawn {
-            let is_busy = match guard.as_ref() {
+            let is_busy = match guard.get(&local_id) {
                 Some(existing) => existing.active_turn.lock().await.is_some(),
                 None => false,
             };
             if is_busy {
                 if settings.queue_mode == crate::models::QueueMode::Immediate {
-                    if let Some(old) = guard.take() {
+                    if let Some(old) = guard.remove(&local_id) {
                         Self::terminate_warm(old, true).await;
                     }
                     // Refresh conv in case agy_conversation_id was bound during Turn 1
@@ -270,18 +313,22 @@ impl SessionManager {
                     return Err("A turn is already in progress for this conversation".to_string());
                 }
             }
-        } else if let Some(old) = guard.take() {
+        } else if let Some(old) = guard.remove(&local_id) {
             Self::terminate_warm(old, true).await;
             if let Some(fresh_conv) = self.storage.get_conversation(&local_id)? {
                 conv = fresh_conv;
             }
         }
 
-        if guard.is_none() {
+        if !guard.contains_key(&local_id) {
+            let evicted = Self::collect_evictions_for_capacity(&mut guard, 1).await;
+            for old in evicted {
+                Self::terminate_warm(old, true).await;
+            }
             let wp = self
                 .spawn_warm_process(&agy_bin, desired_key, conv.agy_conversation_id.as_deref())
                 .await?;
-            *guard = Some(wp);
+            guard.insert(local_id.clone(), wp);
         }
 
         let turn_id = Uuid::new_v4().to_string();
@@ -312,7 +359,7 @@ impl SessionManager {
         });
         self.storage.save_transcript(&transcript)?;
 
-        let wp = guard.as_mut().expect("warm process initialized");
+        let wp = guard.get_mut(&local_id).expect("warm process initialized");
         {
             let mut active = wp.active_turn.lock().await;
             *active = Some(InFlightTurn {
@@ -350,7 +397,7 @@ impl SessionManager {
         if let Err(e) = write_res {
             // TurnStarted was already emitted; drop dead warm slot with mark_cancelled=false
             // so the stdout EOF handler guarantees a matching TurnFinished { status: "ERROR" }
-            if let Some(old) = guard.take() {
+            if let Some(old) = guard.remove(&local_id) {
                 Self::terminate_warm(old, false).await;
             }
             if e.kind() != std::io::ErrorKind::BrokenPipe {
@@ -695,10 +742,11 @@ impl SessionManager {
 
         // 5-minute idle reaper task (wakes once per minute while alive, exits immediately once closed)
         {
-            let warm_slot = self.warm.clone();
+            let warm_pool = self.warm_pool.clone();
             let alive_watch = alive.clone();
             let last_watch = last_activity.clone();
             let active_watch = active_turn.clone();
+            let target_local_id = key.local_id.clone();
             let target_pid = pid;
             tokio::spawn(async move {
                 loop {
@@ -716,9 +764,13 @@ impl SessionManager {
                         .unwrap_or(Duration::ZERO);
                     if elapsed >= IDLE_TIMEOUT {
                         let evicted = {
-                            let mut guard = warm_slot.lock().await;
-                            if guard.as_ref().map(|w| w.pid == target_pid).unwrap_or(false) {
-                                guard.take()
+                            let mut guard = warm_pool.lock().await;
+                            if guard
+                                .get(&target_local_id)
+                                .map(|w| w.pid == target_pid)
+                                .unwrap_or(false)
+                            {
+                                guard.remove(&target_local_id)
                             } else {
                                 None
                             }
@@ -1146,8 +1198,9 @@ fn main() {
             .expect("same prewarmed process kept alive");
         assert_eq!(pid_prewarm, pid_after_turn);
 
-        // Calling prewarm again for conv2 while idle cleanly swaps to conv2
+        // Calling prewarm again for conv2 keeps BOTH conv1 and conv2 warm in the bounded pool
         mgr.prewarm(conv2.local_id.clone()).await.unwrap();
+        assert_eq!(mgr.active_pid(&conv1.local_id).await, Some(pid_after_turn));
         assert!(mgr.active_pid(&conv2.local_id).await.is_some());
     }
 }

@@ -1,29 +1,26 @@
 import "./styles/app.css";
+import { createKeyDownHandler } from "./controllers/shortcuts_controller";
+import { createStreamEventHandler } from "./controllers/stream_controller";
 import { type ApiClient, createTauriApiClient } from "./ipc";
-import { escapeHtml, renderSafeMarkdown } from "./markdown";
+import { escapeHtml } from "./markdown";
 import {
   type AppState,
   type RightPanelTab,
   type SettingsTab,
-  applyStreamEventToTranscript,
   createInitialState,
-  onTurnFinishedDequeue,
   removeQueuedPrompt,
   submitComposerPrompt,
 } from "./state";
 import { StreamBatcher } from "./stream_batcher";
 import type {
   ExecutionMode,
-  FrontendStreamEvent,
   InterfaceLayout,
   QueueMode,
   SendKey,
 } from "./types";
 import {
   type AuthBannerUiState,
-  formatToolStepBody,
   renderChatAreaHtml,
-  stepDomKey,
 } from "./ui/chat";
 import {
   type ModelMenuState,
@@ -50,7 +47,6 @@ import {
   THEME_PRESETS,
   applyAppearanceToDom,
   playAgentChime,
-  triggerAgentNotification,
 } from "./ui/theme_audio";
 import {
   formatTokenAnalyticsMarkdownTable,
@@ -143,6 +139,8 @@ export async function mountApp(
     const oldScroller = root.querySelector<HTMLElement>(
       "#chat-scroll-container",
     );
+    const prevSidebarScroll =
+      root.querySelector<HTMLElement>(".rg-sidebar-scroll")?.scrollTop ?? 0;
     const wasNearBottom =
       !oldScroller ||
       oldScroller.scrollHeight -
@@ -203,6 +201,12 @@ export async function mountApp(
     const scroller = root.querySelector<HTMLElement>("#chat-scroll-container");
     if (scroller) {
       scroller.scrollTop = wasNearBottom ? scroller.scrollHeight : prevScroll;
+    }
+    const nextSidebarScroll = root.querySelector<HTMLElement>(
+      ".rg-sidebar-scroll",
+    );
+    if (nextSidebarScroll) {
+      nextSidebarScroll.scrollTop = prevSidebarScroll;
     }
 
     if (wasSearchFocused) {
@@ -300,6 +304,8 @@ export async function mountApp(
       renderFullShell();
       return;
     }
+    const prevSidebarScroll =
+      slot.querySelector<HTMLElement>(".rg-sidebar-scroll")?.scrollTop ?? 0;
     const activeEl = document.activeElement;
     const wasSearchFocused = activeEl?.id === "sidebar-search";
     const selStart = wasSearchFocused
@@ -309,13 +315,37 @@ export async function mountApp(
       ? (activeEl as HTMLInputElement).selectionEnd
       : null;
     slot.innerHTML = renderSidebarHtml(state, collapsedProjects);
+    const nextSidebarScroll = slot.querySelector<HTMLElement>(
+      ".rg-sidebar-scroll",
+    );
+    if (nextSidebarScroll) {
+      nextSidebarScroll.scrollTop = prevSidebarScroll;
+    }
     if (wasSearchFocused) {
       const searchEl = root.querySelector<HTMLInputElement>("#sidebar-search");
       if (searchEl) {
-        searchEl.focus();
+        searchEl.focus({ preventScroll: true });
         if (selStart !== null && selEnd !== null) {
           searchEl.setSelectionRange(selStart, selEnd);
         }
+      }
+    }
+  }
+
+  function refreshConversationSwitchSlots(focusComposer = false): void {
+    if (!root.querySelector<HTMLElement>("#sidebar-slot")) {
+      renderFullShell(focusComposer);
+      return;
+    }
+    refreshSidebarOnly();
+    refreshChatAreaOnly();
+    refreshComposerMenusOnly();
+    refreshRightPanelOnly();
+    if (focusComposer) {
+      const inp = root.querySelector<HTMLTextAreaElement>("#composer-input");
+      if (inp) {
+        inp.focus({ preventScroll: true });
+        inp.setSelectionRange(inp.value.length, inp.value.length);
       }
     }
   }
@@ -329,6 +359,8 @@ export async function mountApp(
     const oldScroller = root.querySelector<HTMLElement>(
       "#chat-scroll-container",
     );
+    const prevSidebarScroll =
+      root.querySelector<HTMLElement>(".rg-sidebar-scroll")?.scrollTop ?? 0;
     const wasNearBottom =
       !oldScroller ||
       oldScroller.scrollHeight -
@@ -340,6 +372,12 @@ export async function mountApp(
     const scroller = root.querySelector<HTMLElement>("#chat-scroll-container");
     if (scroller) {
       scroller.scrollTop = wasNearBottom ? scroller.scrollHeight : prevScroll;
+    }
+    const nextSidebarScroll = root.querySelector<HTMLElement>(
+      ".rg-sidebar-scroll",
+    );
+    if (nextSidebarScroll) {
+      nextSidebarScroll.scrollTop = prevSidebarScroll;
     }
   }
 
@@ -793,7 +831,7 @@ export async function mountApp(
       selectedArtifactPreview: null,
       selectedFilePreview: null,
     };
-    renderFullShell(true);
+    refreshConversationSwitchSlots(true);
     void client.prewarmSession?.(convId);
     if (!alreadyCached) {
       await ensureTranscriptLoaded(convId);
@@ -1008,249 +1046,24 @@ export async function mountApp(
     }
   }
 
-  function updateStepStatusBadgeDom(domKey: string, status: string): void {
-    const badges = root.querySelectorAll<HTMLElement>(
-      `[data-step-status-key="${domKey}"]`,
-    );
-    const label = status === "active" ? "active" : status;
-    badges.forEach((badge) => {
-      badge.textContent = badge.closest("#diff-drawer-slot") && status === "active" ? "running" : label;
-      badge.classList.toggle("is-active", status === "active");
-      badge.classList.toggle("is-error", status === "error");
-    });
-  }
-
-  function handleStreamEvent(ev: FrontendStreamEvent): void {
-    if (ev.type === "conversation_updated") {
-      state = {
-        ...state,
-        conversations: state.conversations.map((c) =>
-          c.local_id === ev.conversation.local_id ? ev.conversation : c,
-        ),
-      };
-      renderFullShell();
-      return;
-    }
-
-    const convId = ev.local_id;
-    const current = state.transcripts[convId] || {
-      local_id: convId,
-      turns: [],
-    };
-
-    if (ev.type === "turn_started") {
-      const turns = [...current.turns];
-      const hasTurn = turns.some((t) => t.turn_id === ev.turn_id);
-      if (!hasTurn) {
-        const pendingIdx = turns.findIndex((t) =>
-          t.turn_id.startsWith("pending-"),
-        );
-        if (pendingIdx >= 0) {
-          turns[pendingIdx] = { ...turns[pendingIdx], turn_id: ev.turn_id };
-        } else {
-          turns.push({
-            turn_id: ev.turn_id,
-            user_text: "(Continued turn)",
-            created_at_ms: Date.now(),
-            steps: [],
-            usage: null,
-            denied_actions: [],
-          });
-        }
-      }
-      state = {
-        ...state,
-        inFlightByConv: { ...state.inFlightByConv, [convId]: true },
-        transcripts: {
-          ...state.transcripts,
-          [convId]: { local_id: convId, turns },
-        },
-      };
-      if (convId === state.activeConversationId) {
-        renderFullShell();
-      }
-      return;
-    }
-
-    if (ev.type === "session_bound") {
-      state = {
-        ...state,
-        conversations: state.conversations.map((c) =>
-          c.local_id === convId
-            ? { ...c, agy_conversation_id: ev.agy_conversation_id }
-            : c,
-        ),
-      };
-      return;
-    }
-
-    if (ev.type === "step_delta") {
-      const domKey = stepDomKey(ev.turn_id, ev.step.step_index, ev.step.kind);
-      const existingNode =
-        convId === state.activeConversationId
-          ? root.querySelector<HTMLElement>(`[data-step-key="${domKey}"]`)
-          : null;
-
-      state = {
-        ...state,
-        transcripts: {
-          ...state.transcripts,
-          [convId]: applyStreamEventToTranscript(current, ev),
-        },
-      };
-
-      if (convId !== state.activeConversationId) {
-        return;
-      }
-
-      if (existingNode && ev.step.kind === "agent-response") {
-        const targetText = ev.step.text;
-        batcher.enqueue(domKey, targetText, (latestText) => {
-          const liveNode = root.querySelector<HTMLElement>(
-            `[data-step-key="${domKey}"]`,
-          );
-          if (liveNode) {
-            liveNode.innerHTML = renderSafeMarkdown(latestText);
-          }
-          const scroller = root.querySelector<HTMLElement>(
-            "#chat-scroll-container",
-          );
-          if (
-            scroller &&
-            scroller.scrollHeight -
-              scroller.scrollTop -
-              scroller.clientHeight <=
-              64
-          ) {
-            scroller.scrollTop = scroller.scrollHeight;
-          }
-        });
-      } else if (existingNode && ev.step.kind === "thinking") {
-        updateStepStatusBadgeDom(domKey, ev.step.status);
-        const targetText = ev.step.text;
-        batcher.enqueue(domKey, targetText, (latestText) => {
-          const liveNode = root.querySelector<HTMLElement>(
-            `[data-step-key="${domKey}"]`,
-          );
-          if (liveNode) {
-            liveNode.textContent = latestText;
-          }
-        });
-      } else if (
-        existingNode &&
-        (ev.step.kind === "tool" || ev.step.kind === "permission-denied")
-      ) {
-        updateStepStatusBadgeDom(domKey, ev.step.status);
-        const targetText = formatToolStepBody(ev.step);
-        const liveOutputText =
-          [
-            ev.step.tool_output || "",
-            ev.step.error_message ? `Error: ${ev.step.error_message}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n\n") ||
-          (ev.step.status === "active"
-            ? "Command is running..."
-            : "(No command stdout/stderr recorded)");
-        batcher.enqueue(domKey, targetText, (latestText) => {
-          const liveNode = root.querySelector<HTMLElement>(
-            `[data-step-key="${domKey}"]`,
-          );
-          if (liveNode) {
-            liveNode.textContent = latestText;
-          }
-          const rightTerm = root.querySelector<HTMLElement>(
-            `#right-panel-task-output[data-active-task-step-key="${domKey}"]`,
-          );
-          if (rightTerm) {
-            rightTerm.textContent = liveOutputText;
-          }
-        });
-        if (state.overviewOpen && !state.diffDrawerOpen) {
-          refreshOverviewOnly();
-        }
-      } else {
-        refreshChatAreaOnly();
-        if (
-          state.diffDrawerOpen &&
-          state.rightPanelTab === "tasks" &&
-          (ev.step.kind === "tool" || ev.step.kind === "permission-denied")
-        ) {
-          refreshRightPanelOnly();
-        }
-      }
-      return;
-    }
-
-    if (ev.type === "turn_finished") {
-      batcher.flushNow();
-      const updatedTranscript = applyStreamEventToTranscript(current, ev);
-      const latestTurnId =
-        updatedTranscript.turns[updatedTranscript.turns.length - 1]?.turn_id;
-
-      state = {
-        ...state,
-        transcripts: {
-          ...state.transcripts,
-          [convId]: updatedTranscript,
-        },
-        lastErrorByConv: {
-          ...state.lastErrorByConv,
-          [convId]: ev.status === "ERROR" ? ev.error || "Turn failed" : null,
-        },
-      };
-
-      // If a newer turn already replaced this one (e.g. Immediate mode), do not clear inFlight
-      if (latestTurnId && latestTurnId !== ev.turn_id) {
-        renderFullShell();
-        return;
-      }
-
-      const wasUserStopped = Boolean(stoppedByUser[convId]);
-      stoppedByUser[convId] = false;
-
-      if (ev.status === "SUCCESS" && !wasUserStopped) {
-        const dq = onTurnFinishedDequeue(state, convId);
-        state = dq.nextState;
-        refreshChatAreaOnly();
-        void refreshUsageInBackground();
-        triggerAgentNotification(
-          state.settings,
-          "RustGravity",
-          ev.denied_actions.length > 0
-            ? `Action requires approval (${ev.denied_actions.join(", ")})`
-            : "Agent turn completed",
-        );
-        if (state.overviewOpen || state.diffDrawerOpen) {
-          void loadConversationOverview(convId);
-        }
-        if (state.diffDrawerOpen && state.rightPanelTab === "review" && convId === state.activeConversationId) {
-          void loadGitDiff().then(() => refreshRightPanelOnly());
-        } else if (state.diffDrawerOpen && state.rightPanelTab === "tasks" && convId === state.activeConversationId) {
-          refreshRightPanelOnly();
-        }
-        if (dq.dispatchNext) {
-          void dispatchPromptToBackend(convId, dq.dispatchNext);
-        }
-      } else {
-        state = {
-          ...state,
-          inFlightByConv: { ...state.inFlightByConv, [convId]: false },
-        };
-        refreshChatAreaOnly();
-        if (ev.status === "ERROR") {
-          triggerAgentNotification(
-            state.settings,
-            "RustGravity",
-            ev.error || "Agent turn failed",
-          );
-        }
-        if (state.diffDrawerOpen && state.rightPanelTab === "tasks" && convId === state.activeConversationId) {
-          refreshRightPanelOnly();
-        }
-      }
-    }
-  }
+  const handleStreamEvent = createStreamEventHandler({
+    root,
+    batcher,
+    stoppedByUser,
+    getState: () => state,
+    setState: (next) => {
+      state = next;
+    },
+    refreshSidebarOnly,
+    refreshChatAreaOnly,
+    refreshComposerMenusOnly,
+    refreshOverviewOnly,
+    refreshRightPanelOnly,
+    refreshUsageInBackground,
+    loadConversationOverview,
+    loadGitDiff,
+    dispatchPromptToBackend,
+  });
 
   // Fast non-blocking bootstrap: render shell immediately, then load transcript & warm agy in background
   const boot = await client.getBootstrapState();
@@ -1429,7 +1242,7 @@ export async function mountApp(
       switch (action) {
         case "toggle-sidebar": {
           state = { ...state, sidebarCollapsed: !state.sidebarCollapsed };
-          renderFullShell();
+          refreshSidebarOnly();
           break;
         }
         case "open-settings": {
@@ -1504,13 +1317,13 @@ export async function mountApp(
         }
         case "new-conversation": {
           await createConversationForProject(state.activeProjectId);
-          renderFullShell(true);
+          refreshConversationSwitchSlots(true);
           break;
         }
         case "new-project-conv": {
           const pid = target.getAttribute("data-project-id");
           await createConversationForProject(pid);
-          renderFullShell(true);
+          refreshConversationSwitchSlots(true);
           break;
         }
         case "toggle-project-collapse": {
@@ -1532,7 +1345,7 @@ export async function mountApp(
             await selectConversation(firstProjConv.local_id);
           } else {
             await createConversationForProject(pid);
-            renderFullShell(true);
+            refreshConversationSwitchSlots(true);
           }
           break;
         }
@@ -1552,7 +1365,7 @@ export async function mountApp(
                 c.local_id === cid ? updated : c,
               ),
             };
-            renderFullShell();
+            refreshSidebarOnly();
           }
           break;
         }
@@ -1573,7 +1386,10 @@ export async function mountApp(
                   c.local_id === cid ? updated : c,
                 ),
               };
-              renderFullShell();
+              refreshSidebarOnly();
+              if (state.activeConversationId === cid) {
+                refreshChatAreaOnly();
+              }
             }
           }
           break;
@@ -2958,190 +2774,41 @@ export async function mountApp(
     }
   };
 
-  const onKeyDown = async (e: KeyboardEvent) => {
-    try {
-      if (e.key === "Escape") {
-        if (modelMenu.open) {
-          modelMenu.open = false;
-          modelMenu.activeSubmenu = null;
-          refreshModelMenuSlot();
-          return;
-        }
-        if (modeMenuOpen || contextMenuOpen) {
-          modeMenuOpen = false;
-          contextMenuOpen = false;
-          refreshComposerMenusOnly();
-          return;
-        }
-        if (state.convMenuOpen) {
-          state = { ...state, convMenuOpen: false };
-          refreshConvMoreMenuOnly();
-          return;
-        }
-        if (popover.kind !== "none") {
-          popover = { kind: "none" };
-          refreshPopoverSlot();
-          return;
-        }
-        if (state.remoteQrModalOpen) {
-          state = { ...state, remoteQrModalOpen: false };
-          refreshSettingsOnly();
-          return;
-        }
-        if (state.settingsOpen) {
-          state = { ...state, settingsOpen: false };
-          refreshSettingsOnly();
-          return;
-        }
-      }
-
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.shiftKey || e.altKey) &&
-        e.key.toLowerCase() === "b"
-      ) {
-        e.preventDefault();
-        if (state.diffDrawerOpen) {
-          state = { ...state, diffDrawerOpen: false };
-          refreshRightPanelOnly();
-        } else {
-          await openRightPanel(state.rightPanelTab);
-        }
-        return;
-      }
-
-      if (e.altKey && e.shiftKey && e.key.toLowerCase() === "p") {
-        e.preventDefault();
-        const cid = state.activeConversationId;
-        if (cid) {
-          const updated = await client.togglePinConversation(cid);
-          state = {
-            ...state,
-            conversations: state.conversations.map((c) =>
-              c.local_id === cid ? updated : c,
-            ),
-          };
-          renderFullShell();
-        }
-        return;
-      }
-
-      if (
-        e.altKey &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        (e.key === "ArrowUp" || e.key === "ArrowDown")
-      ) {
-        if (state.conversations.length > 1) {
-          e.preventDefault();
-          const idx = state.conversations.findIndex(
-            (c) => c.local_id === state.activeConversationId,
-          );
-          const delta = e.key === "ArrowUp" ? -1 : 1;
-          const nextIdx =
-            idx < 0
-              ? 0
-              : (idx + delta + state.conversations.length) %
-                state.conversations.length;
-          await selectConversation(state.conversations[nextIdx].local_id);
-        }
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        state = {
-          ...state,
-          overviewOpen: !state.overviewOpen,
-          diffDrawerOpen: false,
-        };
-        refreshRightPanelOnly();
-        refreshOverviewOnly();
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        state = { ...state, sidebarCollapsed: !state.sidebarCollapsed };
-        renderFullShell();
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        root.querySelector<HTMLInputElement>("#sidebar-search")?.focus();
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
-        e.preventDefault();
-        root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
-        e.preventDefault();
-        root.querySelector<HTMLButtonElement>("#composer-model-trigger")?.click();
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
-        const cid = state.activeConversationId;
-        if (cid && state.inFlightByConv[cid]) {
-          e.preventDefault();
-          stoppedByUser[cid] = true;
-          await client.stopChatGeneration(cid);
-        }
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        await createConversationForProject(state.activeProjectId);
-        renderFullShell(true);
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && (e.key === "," || e.key === "?")) {
-        e.preventDefault();
-        if (e.key === "?") {
-          state = { ...state, settingsOpen: true, settingsTab: "shortcuts" };
-        } else {
-          state = { ...state, settingsOpen: !state.settingsOpen };
-        }
-        refreshSettingsOnly();
-        return;
-      }
-
-      const active = document.activeElement;
-      if (active && active.id === "settings-remote-device-name" && e.key === "Enter") {
-        e.preventDefault();
-        root
-          .querySelector<HTMLButtonElement>("[data-action='save-remote-device-name']")
-          ?.click();
-        return;
-      }
-      if (active && active.id === "agy-login-code-input" && e.key === "Enter") {
-        e.preventDefault();
-        root
-          .querySelector<HTMLButtonElement>("[data-action='submit-agy-login']")
-          ?.click();
-        return;
-      }
-      if (active && active.id === "composer-input" && e.key === "Enter") {
-        const wantsCtrl = state.settings.send_key === "ctrl-enter";
-        if (wantsCtrl && (e.ctrlKey || e.metaKey)) {
-          e.preventDefault();
-          await handleSendOrStop();
-        } else if (!wantsCtrl && !e.shiftKey) {
-          e.preventDefault();
-          await handleSendOrStop();
-        }
-      }
-    } catch {
-      // handled safely
-    }
-  };
+  const onKeyDown = createKeyDownHandler({
+    root,
+    client,
+    modelMenu,
+    stoppedByUser,
+    getState: () => state,
+    setState: (next) => {
+      state = next;
+    },
+    getMenus: () => ({
+      modeMenuOpen,
+      contextMenuOpen,
+      hasPopover: popover.kind !== "none",
+    }),
+    closeMenus: () => {
+      modeMenuOpen = false;
+      contextMenuOpen = false;
+    },
+    clearPopover: () => {
+      popover = { kind: "none" };
+    },
+    refreshModelMenuSlot,
+    refreshComposerMenusOnly,
+    refreshConvMoreMenuOnly,
+    refreshPopoverSlot,
+    refreshSettingsOnly,
+    refreshRightPanelOnly,
+    refreshOverviewOnly,
+    refreshSidebarOnly,
+    refreshConversationSwitchSlots,
+    openRightPanel,
+    selectConversation,
+    createConversationForProject,
+    handleSendOrStop,
+  });
 
   const onMouseOver = (e: MouseEvent) => {
     const rawTarget = e.target as HTMLElement | null;

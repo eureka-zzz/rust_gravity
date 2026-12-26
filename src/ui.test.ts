@@ -1190,4 +1190,117 @@ describe("RustGravity Antigravity 2.0 UI", () => {
 
     expect(/[\u{1F300}-\u{1FAFF}]/u.test(root.textContent || "")).toBe(false);
   });
+
+  it("sorts sidebar projects and conversations latest-to-oldest and preserves sidebar scroll on click and new-project-conv", async () => {
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const { client } = createMockClient();
+    const baseBoot = await client.getBootstrapState();
+    const now = Date.now();
+
+    const customBoot: BootstrapState = {
+      ...baseBoot,
+      projects: [
+        {
+          id: "proj-alpha",
+          name: "Alpha Project",
+          path: "/tmp/alpha",
+          created_at_ms: now - 500_000,
+        },
+        {
+          id: "proj-zeta",
+          name: "Zeta Project",
+          path: "/tmp/zeta",
+          created_at_ms: now - 400_000,
+        },
+      ],
+      conversations: [
+        {
+          local_id: "conv-alpha-old",
+          agy_conversation_id: null,
+          project_id: "proj-alpha",
+          title: "Alpha Older Chat",
+          pinned: false,
+          created_at_ms: now - 300_000,
+          updated_at_ms: now - 300_000,
+          model: "gemini-4-carbon-high",
+          effort: "high",
+          mode: "request-review",
+          last_usage: null,
+        },
+        {
+          local_id: "conv-zeta-old",
+          agy_conversation_id: null,
+          project_id: "proj-zeta",
+          title: "Zeta Older Chat",
+          pinned: false,
+          created_at_ms: now - 200_000,
+          updated_at_ms: now - 200_000,
+          model: "gemini-4-carbon-high",
+          effort: "high",
+          mode: "request-review",
+          last_usage: null,
+        },
+        {
+          local_id: "conv-zeta-new",
+          agy_conversation_id: null,
+          project_id: "proj-zeta",
+          title: "Zeta Latest Chat",
+          pinned: false,
+          created_at_ms: now - 10_000,
+          updated_at_ms: now - 10_000,
+          model: "gemini-4-carbon-high",
+          effort: "high",
+          mode: "request-review",
+          last_usage: null,
+        },
+      ],
+    };
+    client.getBootstrapState = vi.fn().mockResolvedValue(customBoot);
+
+    const unmount = await mountApp(root, client);
+
+    // Zeta Project has the most recent chat, so it must appear BEFORE Alpha Project (not alphabetical)
+    const projectLabels = Array.from(
+      root.querySelectorAll<HTMLElement>(".rg-project-label span"),
+    ).map((el) => el.textContent?.trim());
+    expect(projectLabels).toEqual(["Zeta Project", "Alpha Project"]);
+
+    // Within Zeta Project, Zeta Latest Chat must appear BEFORE Zeta Older Chat
+    const convTitles = Array.from(
+      root.querySelectorAll<HTMLElement>(".rg-project-group .rg-conv-title"),
+    ).map((el) => el.textContent?.trim());
+    expect(convTitles).toEqual([
+      "Zeta Latest Chat",
+      "Zeta Older Chat",
+      "Alpha Older Chat",
+    ]);
+
+    // Simulate user scrolled down inside sidebar
+    const sidebarScroll = root.querySelector<HTMLElement>(".rg-sidebar-scroll")!;
+    sidebarScroll.scrollTop = 240;
+
+    // Click an existing conversation -> sidebar scroll position must NOT reset to 0
+    root
+      .querySelector<HTMLElement>("[data-action='select-conv'][data-conv-id='conv-alpha-old']")!
+      .click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      root.querySelector<HTMLElement>(".rg-sidebar-scroll")!.scrollTop,
+    ).toBe(240);
+
+    // Click new chat in a project -> sidebar scroll position must STILL stay preserved
+    root
+      .querySelector<HTMLButtonElement>("[data-action='new-project-conv'][data-project-id='proj-alpha']")!
+      .click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      root.querySelector<HTMLElement>(".rg-sidebar-scroll")!.scrollTop,
+    ).toBe(240);
+
+    unmount();
+    root.remove();
+  });
 });

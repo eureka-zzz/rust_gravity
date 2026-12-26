@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
@@ -13,9 +13,10 @@ const MAX_WORKSPACE_FILES_HARD_CAP: usize = 2000;
 const MAX_DIFF_BYTES: usize = 128 * 1024;
 const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
 const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_WORKSPACE_CACHE_ENTRIES: usize = 16;
 
-fn workspace_files_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Vec<String>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<String>)>>> = OnceLock::new();
+fn workspace_files_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Arc<Vec<String>>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Arc<Vec<String>>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -72,29 +73,40 @@ pub fn list_workspace_files(
         guard.and_then(|map| {
             map.get(root)
                 .filter(|(ts, _)| ts.elapsed() < WORKSPACE_CACHE_TTL)
-                .map(|(_, files)| files.clone())
+                .map(|(_, files)| Arc::clone(files))
         })
     };
 
     let all_files = match cached_all {
         Some(list) => list,
         None => {
-            let scanned = scan_workspace_files_uncached(root);
+            let scanned = Arc::new(scan_workspace_files_uncached(root));
             if let Ok(mut map) = workspace_files_cache().lock() {
-                map.insert(root.to_path_buf(), (Instant::now(), scanned.clone()));
+                map.retain(|_, (ts, _)| ts.elapsed() < WORKSPACE_CACHE_TTL);
+                while map.len() >= MAX_WORKSPACE_CACHE_ENTRIES {
+                    let oldest_key = map
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone());
+                    let Some(k) = oldest_key else {
+                        break;
+                    };
+                    map.remove(&k);
+                }
+                map.insert(root.to_path_buf(), (Instant::now(), Arc::clone(&scanned)));
             }
             scanned
         }
     };
 
     let mut out = Vec::with_capacity(effective_limit.min(all_files.len()));
-    for path in all_files {
+    for path in all_files.iter() {
         if let Some(ref q) = needle {
             if !path.to_ascii_lowercase().contains(q) {
                 continue;
             }
         }
-        out.push(path);
+        out.push(path.clone());
         if out.len() >= effective_limit {
             break;
         }
