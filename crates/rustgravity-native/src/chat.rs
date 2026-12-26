@@ -1,6 +1,8 @@
 use crate::overview_panel::{render_conv_more_menu, OverviewAction};
 use crate::state::{format_relative_age, NativeAppState};
-use crate::theme::{card_frame, status_pill, user_bubble_frame};
+use crate::theme::{
+    card_frame, icon_button, paint_icon, status_pill, user_bubble_frame, IconKind,
+};
 use egui::{Label, Margin, RichText, ScrollArea, Stroke, TextWrapMode};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use rustgravity_core::models::{ExecutionMode, StepKind, StepStatus};
@@ -69,10 +71,14 @@ pub fn render_chat_area(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         if !state.sidebar_open
-                            && ui
-                                .small_button("◧")
-                                .on_hover_text("Expand sidebar (Ctrl+B)")
-                                .clicked()
+                            && icon_button(
+                                ui,
+                                p,
+                                IconKind::PanelLeft,
+                                false,
+                                "Expand sidebar (Ctrl+B)",
+                            )
+                            .clicked()
                         {
                             action = Some(ChatAction::ExpandSidebar);
                         }
@@ -89,24 +95,34 @@ pub fn render_chat_area(
                             }
                         }
 
-                        // Right 3 header action icons: `◫` Right Panel, `☰` Overview, `⋮` Conv More
+                        // Right 3 vector icon buttons: Right Panel, Overview, Conv More (zero tofu boxes!)
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .selectable_label(state.right_panel_open, "◫")
-                                .on_hover_text("Toggle Right Side Panel (Ctrl+Shift+B)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                p,
+                                IconKind::PanelRight,
+                                state.right_panel_open,
+                                "Toggle Right Side Panel (Ctrl+Shift+B)",
+                            )
+                            .clicked()
                             {
                                 action = Some(ChatAction::ToggleRightPanel);
                             }
-                            let ov_label = if has_running_tool { "☰ •" } else { "☰" };
-                            if ui
-                                .selectable_label(
-                                    state.overview_open && !state.right_panel_open,
-                                    ov_label,
-                                )
-                                .on_hover_text("Toggle Overview panel")
-                                .clicked()
-                            {
+                            let ov_resp = icon_button(
+                                ui,
+                                p,
+                                IconKind::OverviewList,
+                                state.overview_open && !state.right_panel_open,
+                                "Toggle Overview panel",
+                            );
+                            if has_running_tool {
+                                ui.painter().circle_filled(
+                                    egui::pos2(ov_resp.rect.right() - 4.0, ov_resp.rect.top() + 4.0),
+                                    3.0,
+                                    p.accent_green,
+                                );
+                            }
+                            if ov_resp.clicked() {
                                 action = Some(ChatAction::ToggleOverview);
                             }
                             if let Some(ov_act) = render_conv_more_menu(ui, state) {
@@ -164,15 +180,16 @@ pub fn render_chat_area(
                     });
             }
 
-            // Main scrollable chat stream (780px centered column with proper Word Wrap!)
+            // Capture live CentralPanel width BEFORE ScrollArea so opening Right Panel ALWAYS reflows & wraps!
+            let panel_w = ui.available_width();
+            let col_w = (panel_w - 36.0).clamp(200.0, 780.0);
+            let side_pad = ((panel_w - col_w) * 0.5).max(12.0);
+
             ScrollArea::vertical()
                 .id_salt("rg_chat_scroll")
+                .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    let avail = ui.available_width();
-                    let col_w = (avail - 32.0).clamp(240.0, 780.0);
-                    let side_pad = ((avail - col_w) * 0.5).max(16.0);
-
                     egui::Frame::none()
                         .inner_margin(Margin {
                             left: side_pad,
@@ -181,7 +198,8 @@ pub fn render_chat_area(
                             bottom: 18.0,
                         })
                         .show(ui, |ui| {
-                            ui.set_width(col_w);
+                            ui.set_min_width(col_w);
+                            ui.set_max_width(col_w);
                             ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
 
                             let Some(cid) = state.active_conv_id.clone() else {
@@ -202,17 +220,26 @@ pub fn render_chat_area(
                                 let verbose = state.settings.conversation_steps == "verbose";
 
                                 for (idx, turn) in turns.iter().enumerate() {
-                                    // User message bubble
-                                    user_bubble_frame(p).show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(&turn.user_text)
-                                                    .color(p.text_primary),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
+                                    // User message bubble: right-aligned (max 78% of column width), matching `.rg-user-msg`
+                                    let bubble_max = (col_w * 0.78).max(160.0);
+                                    let left_push = (col_w - bubble_max).max(0.0);
+                                    egui::Frame::none()
+                                        .inner_margin(Margin {
+                                            left: left_push,
+                                            right: 0.0,
+                                            top: 0.0,
+                                            bottom: 0.0,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(bubble_max);
+                                            user_bubble_frame(p).show(ui, |ui| {
+                                                ui.set_max_width(bubble_max - 28.0);
+                                                ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+                                                CommonMarkViewer::new()
+                                                    .max_image_width(Some((bubble_max - 28.0) as usize))
+                                                    .show(ui, md_cache, &turn.user_text);
+                                            });
+                                        });
                                     ui.add_space(10.0);
 
                                     // Assistant steps
@@ -480,8 +507,8 @@ pub fn render_chat_area(
 fn render_empty_hero(ui: &mut egui::Ui, p: crate::theme::Palette) {
     ui.add_space(64.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new("◆").size(36.0).color(p.accent_blue));
-        ui.add_space(6.0);
+        paint_icon(ui, IconKind::Logo, 38.0, p.accent_blue);
+        ui.add_space(8.0);
         ui.label(RichText::new("RustGravity").strong().size(20.0));
         ui.add_space(4.0);
         ui.label(

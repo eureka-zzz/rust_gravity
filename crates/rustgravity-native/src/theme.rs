@@ -1,6 +1,6 @@
 use egui::{
-    Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect, Rounding, Stroke,
-    TextStyle, TextWrapMode, Ui, Vec2, Visuals,
+    pos2, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect, Response, Rounding,
+    Sense, Stroke, TextStyle, TextWrapMode, Ui, Vec2, Visuals,
 };
 use qrcode::{Color as QrColor, QrCode};
 use rustgravity_core::models::AppSettings;
@@ -218,8 +218,196 @@ impl Palette {
     }
 }
 
-/// Loads crisp native OS TrueType fonts (Segoe UI / Inter / Consolas / DejaVu) so text looks sharp
-/// instead of egui's thin default Ubuntu-Light fallback.
+/// Crisp vector monochrome icons painted directly via `egui::Painter` (zero font glyph/tofu issues!).
+#[derive(Debug, Clone, Copy)]
+pub enum IconKind {
+    Logo,
+    PanelLeft,
+    PanelRight,
+    OverviewList,
+    MoreVertical,
+    ChevronRight,
+    ChevronDown,
+    Plus,
+    Close,
+    StarOutline,
+    StarFilled,
+    Edit,
+    Settings,
+    SendUp,
+    StopSquare,
+    Shield,
+}
+
+pub fn paint_icon(ui: &mut Ui, icon: IconKind, size: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_icon_in_rect(ui.painter(), rect, icon, color);
+    resp
+}
+
+pub fn icon_button(
+    ui: &mut Ui,
+    p: Palette,
+    icon: IconKind,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    let btn_size = Vec2::splat(26.0);
+    let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
+    let bg = if active {
+        p.bg_pill
+    } else if resp.hovered() {
+        p.bg_pill_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    }
+    let fg = if active || resp.hovered() {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
+    paint_icon_in_rect(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+pub fn mini_icon_button(
+    ui: &mut Ui,
+    p: Palette,
+    icon: IconKind,
+    tooltip: &str,
+) -> Response {
+    let btn_size = Vec2::splat(20.0);
+    let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, Rounding::same(4.0), p.bg_pill_hover);
+    }
+    let fg = if resp.hovered() {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.0));
+    paint_icon_in_rect(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+pub fn paint_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let c = rect.center();
+    let w = rect.width();
+    let h = rect.height();
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top();
+    let b = rect.bottom();
+
+    match icon {
+        IconKind::Logo => {
+            // Crisp Antigravity / RustGravity diamond mark
+            let pts = vec![
+                pos2(c.x, t + h * 0.08),
+                pos2(r - w * 0.08, c.y),
+                pos2(c.x, b - h * 0.08),
+                pos2(l + w * 0.08, c.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            painter.circle_filled(c, w * 0.16, Color32::from_rgb(5, 6, 8));
+        }
+        IconKind::PanelLeft => {
+            let box_r = rect.shrink(1.0);
+            painter.rect_stroke(box_r, Rounding::same(2.0), s);
+            let div_x = box_r.left() + box_r.width() * 0.35;
+            painter.line_segment([pos2(div_x, box_r.top()), pos2(div_x, box_r.bottom())], s);
+        }
+        IconKind::PanelRight => {
+            let box_r = rect.shrink(1.0);
+            painter.rect_stroke(box_r, Rounding::same(2.0), s);
+            let div_x = box_r.right() - box_r.width() * 0.35;
+            painter.line_segment([pos2(div_x, box_r.top()), pos2(div_x, box_r.bottom())], s);
+        }
+        IconKind::OverviewList => {
+            for frac in [0.25, 0.5, 0.75] {
+                let y = t + h * frac;
+                painter.line_segment([pos2(l + w * 0.15, y), pos2(r - w * 0.15, y)], s);
+            }
+        }
+        IconKind::MoreVertical => {
+            for frac in [0.22, 0.5, 0.78] {
+                painter.circle_filled(pos2(c.x, t + h * frac), 1.4, color);
+            }
+        }
+        IconKind::ChevronRight => {
+            let pts = vec![
+                pos2(c.x - w * 0.16, c.y - h * 0.28),
+                pos2(c.x + w * 0.18, c.y),
+                pos2(c.x - w * 0.16, c.y + h * 0.28),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+        }
+        IconKind::ChevronDown => {
+            let pts = vec![
+                pos2(c.x - w * 0.28, c.y - h * 0.14),
+                pos2(c.x, c.y + h * 0.18),
+                pos2(c.x + w * 0.28, c.y - h * 0.14),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+        }
+        IconKind::Plus => {
+            painter.line_segment([pos2(c.x, t + h * 0.18), pos2(c.x, b - h * 0.18)], s);
+            painter.line_segment([pos2(l + w * 0.18, c.y), pos2(r - w * 0.18, c.y)], s);
+        }
+        IconKind::Close => {
+            let m = w * 0.22;
+            painter.line_segment([pos2(l + m, t + m), pos2(r - m, b - m)], s);
+            painter.line_segment([pos2(r - m, t + m), pos2(l + m, b - m)], s);
+        }
+        IconKind::StarOutline => {
+            painter.circle_stroke(c, w * 0.34, s);
+        }
+        IconKind::StarFilled => {
+            painter.circle_filled(c, w * 0.34, color);
+        }
+        IconKind::Edit => {
+            let m = w * 0.2;
+            painter.line_segment([pos2(l + m, b - m), pos2(r - m, t + m)], s);
+            painter.line_segment([pos2(l + m, b - m), pos2(l + m + 3.0, b - m)], s);
+        }
+        IconKind::Settings => {
+            painter.circle_stroke(c, w * 0.34, s);
+            painter.circle_filled(c, w * 0.14, color);
+        }
+        IconKind::SendUp => {
+            painter.line_segment([pos2(c.x, b - h * 0.18), pos2(c.x, t + h * 0.2)], s);
+            let head = vec![
+                pos2(c.x - w * 0.26, t + h * 0.44),
+                pos2(c.x, t + h * 0.18),
+                pos2(c.x + w * 0.26, t + h * 0.44),
+            ];
+            painter.add(egui::Shape::line(head, s));
+        }
+        IconKind::StopSquare => {
+            painter.rect_filled(rect.shrink(w * 0.24), Rounding::same(2.0), color);
+        }
+        IconKind::Shield => {
+            let pts = vec![
+                pos2(c.x, t + h * 0.1),
+                pos2(r - w * 0.16, t + h * 0.26),
+                pos2(r - w * 0.22, c.y + h * 0.16),
+                pos2(c.x, b - h * 0.1),
+                pos2(l + w * 0.22, c.y + h * 0.16),
+                pos2(l + w * 0.16, t + h * 0.26),
+            ];
+            painter.add(egui::Shape::closed_line(pts, s));
+        }
+    }
+}
+
+/// Loads crisp native OS TrueType fonts + symbol fallback (`seguisym.ttf` / `DejaVuSans.ttf`).
 pub fn install_system_fonts(ctx: &egui::Context, font_family: &str) {
     let mut fonts = FontDefinitions::default();
 
@@ -246,6 +434,11 @@ pub fn install_system_fonts(ctx: &egui::Context, font_family: &str) {
         ],
     };
 
+    let symbol_candidates: &[&str] = &[
+        r"C:\Windows\Fonts\seguisym.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+
     let mono_candidates: &[&str] = &[
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\consola.ttf",
@@ -263,6 +456,15 @@ pub fn install_system_fonts(ctx: &egui::Context, font_family: &str) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "rg_ui_sans".to_owned());
+    }
+
+    if let Some(bytes) = symbol_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts
+            .font_data
+            .insert("rg_ui_sym".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        let list = fonts.families.entry(FontFamily::Proportional).or_default();
+        let insert_pos = usize::min(1, list.len());
+        list.insert(insert_pos, "rg_ui_sym".to_owned());
     }
 
     if let Some(bytes) = mono_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
@@ -416,7 +618,7 @@ pub fn draw_qr_code(ui: &mut Ui, data: &str, size: f32) {
     let width = code.width();
     let quiet = 2usize;
     let total_modules = width + quiet * 2;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, Rounding::same(8.0), Color32::WHITE);
@@ -425,11 +627,11 @@ pub fn draw_qr_code(ui: &mut Ui, data: &str, size: f32) {
     for y in 0..width {
         for x in 0..width {
             if code[(x, y)] == QrColor::Dark {
-                let min = egui::pos2(
+                let min = pos2(
                     rect.min.x + ((x + quiet) as f32) * cell,
                     rect.min.y + ((y + quiet) as f32) * cell,
                 );
-                let max = egui::pos2(min.x + cell + 0.35, min.y + cell + 0.35);
+                let max = pos2(min.x + cell + 0.35, min.y + cell + 0.35);
                 painter.rect_filled(Rect::from_min_max(min, max), 0.0, Color32::BLACK);
             }
         }

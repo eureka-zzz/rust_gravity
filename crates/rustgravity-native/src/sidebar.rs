@@ -1,5 +1,5 @@
 use crate::state::{format_relative_age, NativeAppState};
-use crate::theme::Palette;
+use crate::theme::{icon_button, mini_icon_button, paint_icon, IconKind, Palette};
 use egui::{Color32, Label, Margin, RichText, Rounding, ScrollArea, Sense, Stroke, Ui};
 use rustgravity_core::models::ConversationMeta;
 use std::collections::HashMap;
@@ -55,15 +55,18 @@ pub fn render_sidebar(
                         .inner_margin(Margin::symmetric(10.0, 8.0)),
                 )
                 .show_inside(ui, |ui| {
-                    let btn = egui::Button::new(
-                        RichText::new("⚙  Settings").color(p.text_secondary),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(7.0));
-                    if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
-                        action = Some(SidebarAction::OpenSettings);
-                    }
+                    ui.horizontal(|ui| {
+                        paint_icon(ui, IconKind::Settings, 14.0, p.text_secondary);
+                        let btn = egui::Button::new(
+                            RichText::new("Settings").color(p.text_secondary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(7.0));
+                        if ui.add_sized([ui.available_width(), 28.0], btn).clicked() {
+                            action = Some(SidebarAction::OpenSettings);
+                        }
+                    });
                 });
 
             // Top sidebar header + New Conversation + Search (matches `.rg-sidebar-top`)
@@ -71,17 +74,22 @@ pub fn render_sidebar(
                 .inner_margin(Margin::symmetric(12.0, 10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        paint_icon(ui, IconKind::Logo, 18.0, p.accent_blue);
                         ui.label(
-                            RichText::new("◆  RustGravity")
+                            RichText::new("RustGravity")
                                 .strong()
                                 .size(13.5)
                                 .color(p.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("◧")
-                                .on_hover_text("Collapse sidebar (Ctrl+B)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                p,
+                                IconKind::PanelLeft,
+                                false,
+                                "Collapse sidebar (Ctrl+B)",
+                            )
+                            .clicked()
                             {
                                 action = Some(SidebarAction::ToggleSidebar);
                             }
@@ -203,10 +211,13 @@ pub fn render_sidebar(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .small_button("+")
-                                            .on_hover_text("Add Project Folder")
-                                            .clicked()
+                                        if mini_icon_button(
+                                            ui,
+                                            p,
+                                            IconKind::Plus,
+                                            "Add Project Folder",
+                                        )
+                                        .clicked()
                                         {
                                             action = Some(SidebarAction::AddProject);
                                         }
@@ -245,15 +256,22 @@ pub fn render_sidebar(
                                         .inner_margin(Margin::symmetric(4.0, 3.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                let arrow = if is_collapsed { "▸" } else { "▾" };
-                                                if ui
-                                                    .small_button(arrow)
-                                                    .on_hover_text(if is_collapsed {
+                                                let chev = if is_collapsed {
+                                                    IconKind::ChevronRight
+                                                } else {
+                                                    IconKind::ChevronDown
+                                                };
+                                                if mini_icon_button(
+                                                    ui,
+                                                    p,
+                                                    chev,
+                                                    if is_collapsed {
                                                         "Expand"
                                                     } else {
                                                         "Collapse"
-                                                    })
-                                                    .clicked()
+                                                    },
+                                                )
+                                                .clicked()
                                                 {
                                                     action = Some(
                                                         SidebarAction::ToggleProjectCollapse(
@@ -266,13 +284,13 @@ pub fn render_sidebar(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
-                                                        if ui
-                                                            .small_button("+")
-                                                            .on_hover_text(format!(
-                                                                "New chat in {}",
-                                                                proj.name
-                                                            ))
-                                                            .clicked()
+                                                        if mini_icon_button(
+                                                            ui,
+                                                            p,
+                                                            IconKind::Plus,
+                                                            &format!("New chat in {}", proj.name),
+                                                        )
+                                                        .clicked()
                                                         {
                                                             action = Some(
                                                                 SidebarAction::NewConversation(
@@ -402,22 +420,29 @@ fn render_conv_row(
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if was_hovered {
-                        if ui.small_button("✕").on_hover_text("Delete").clicked() {
+                        if mini_icon_button(ui, p, IconKind::Close, "Delete").clicked() {
                             *action = Some(SidebarAction::DeleteConversation(
                                 conv.local_id.clone(),
                             ));
                         }
-                        if ui.small_button("✎").on_hover_text("Rename").clicked() {
+                        if mini_icon_button(ui, p, IconKind::Edit, "Rename").clicked() {
                             *action = Some(SidebarAction::StartRename(
                                 conv.local_id.clone(),
                                 conv.title.clone(),
                             ));
                         }
-                        let star = if conv.pinned { "★" } else { "☆" };
-                        if ui
-                            .small_button(star)
-                            .on_hover_text(if conv.pinned { "Unpin" } else { "Pin" })
-                            .clicked()
+                        let star_icon = if conv.pinned {
+                            IconKind::StarFilled
+                        } else {
+                            IconKind::StarOutline
+                        };
+                        if mini_icon_button(
+                            ui,
+                            p,
+                            star_icon,
+                            if conv.pinned { "Unpin" } else { "Pin" },
+                        )
+                        .clicked()
                         {
                             *action = Some(SidebarAction::TogglePin(conv.local_id.clone()));
                         }

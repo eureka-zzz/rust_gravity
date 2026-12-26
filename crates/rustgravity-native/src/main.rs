@@ -1208,15 +1208,26 @@ impl eframe::App for RustGravityNativeApp {
                             || self.state.settings.remote_control_on_session;
                         if ui
                             .small_button(if remote_on {
-                                "● Remote ON"
+                                "Remote ON"
                             } else {
-                                "○ Remote OFF"
+                                "Remote OFF"
                             })
                             .clicked()
                         {
                             self.state.settings_open = true;
                             self.state.settings_tab = SettingsTab::Account;
                         }
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.5,
+                            if remote_on {
+                                p.accent_green
+                            } else {
+                                p.text_muted
+                            },
+                        );
                         if !self.state.agy_health.found {
                             status_pill(ui, "agy missing", p.accent_red);
                         } else if !self.state.agy_health.authenticated {
@@ -1288,10 +1299,13 @@ impl eframe::App for RustGravityNativeApp {
             }
         }
 
-        // 3. Bottom Floating Pill Composer (`composer.ts` 1:1)
-        if let Some(comp_act) =
-            render_composer(ctx, &mut self.state, &mut self.focus_composer_next)
-        {
+        // 3. Bottom Floating Pill Composer (`composer.ts` 1:1 + live Markdown preview)
+        if let Some(comp_act) = render_composer(
+            ctx,
+            &mut self.state,
+            &mut self.md_cache,
+            &mut self.focus_composer_next,
+        ) {
             match comp_act {
                 ComposerAction::UpdateConfig {
                     model,

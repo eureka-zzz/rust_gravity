@@ -1,8 +1,25 @@
 use crate::state::NativeAppState;
-use crate::theme::{card_frame, composer_pill_frame, status_pill, Palette};
-use egui::{Color32, Key, Margin, Pos2, RichText, Rounding, Stroke, TextWrapMode, Ui, Vec2};
+use crate::theme::{
+    card_frame, composer_pill_frame, paint_icon_in_rect, status_pill, IconKind, Palette,
+};
+use egui::{Color32, Key, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, TextWrapMode, Ui, Vec2};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use rustgravity_core::models::{ExecutionMode, ModelEntry, QuotaSnapshot, SendKey};
 use std::collections::{HashMap, HashSet};
+
+fn has_markdown_formatting(text: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("# ")
+            || t.starts_with("## ")
+            || t.starts_with("### ")
+            || t.starts_with("> ")
+            || t.starts_with("```")
+    }) || text.contains("**")
+        || text.contains('`')
+}
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/usage", "Show server quota (%) and local token usage stats"),
@@ -302,10 +319,11 @@ fn render_usage_hover_submenu(ui: &mut Ui, p: Palette, snapshot: Option<&QuotaSn
     }
 }
 
-/// 1:1 Rust translation of `src/ui/composer.ts`.
+/// 1:1 Rust translation of `src/ui/composer.ts` + live Markdown formatting preview.
 pub fn render_composer(
     ctx: &egui::Context,
     state: &mut NativeAppState,
+    md_cache: &mut CommonMarkCache,
     focus_composer_next: &mut bool,
 ) -> Option<ComposerAction> {
     let p = state.palette;
@@ -345,7 +363,7 @@ pub fn render_composer(
                                     for (idx, qtext) in queue.iter().enumerate() {
                                         let short: String = qtext.chars().take(42).collect();
                                         let chip = format!(
-                                            "Queued #{}: {}{}  ✕",
+                                            "Queued #{}: {}{}  [x]",
                                             idx + 1,
                                             short,
                                             if qtext.len() > 42 { "..." } else { "" }
@@ -365,7 +383,7 @@ pub fn render_composer(
 
                     // Floating pill box (matches `.rg-composer-box`)
                     let pill_resp = composer_pill_frame(p).show(ui, |ui| {
-                        // Compact Markdown text formatting toolbar
+                        // Compact Markdown text formatting toolbar + Live Preview toggle
                         ui.horizontal(|ui| {
                             for (label, tip, snippet) in [
                                 ("B", "Bold (**text**)", "**bold**"),
@@ -373,13 +391,23 @@ pub fn render_composer(
                                 ("</>", "Inline code (`code`)", "`code`"),
                                 ("```", "Code block", "\n```\n\n```\n"),
                                 (">", "Blockquote", "\n> "),
-                                ("•", "Bullet list", "\n- "),
+                                ("List", "Bullet list (- item)", "\n- "),
+                                ("H2", "Heading (## title)", "\n## "),
                             ] {
                                 if ui.small_button(label).on_hover_text(tip).clicked() {
                                     state.draft_text.push_str(snippet);
                                     *focus_composer_next = true;
                                 }
                             }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .selectable_label(state.composer_preview_open, "Preview")
+                                    .on_hover_text("Toggle live Markdown formatting preview")
+                                    .clicked()
+                                {
+                                    state.composer_preview_open = !state.composer_preview_open;
+                                }
+                            });
                         });
                         ui.add_space(3.0);
 
@@ -416,6 +444,38 @@ pub fn render_composer(
                                 }
                                 action = Some(ComposerAction::SendOrStop);
                             }
+                        }
+
+                        // Live formatted Markdown preview (placed AFTER TextEdit so it NEVER shifts TextEdit ID/focus!)
+                        let show_preview = !state.draft_text.trim().is_empty()
+                            && (state.composer_preview_open
+                                || has_markdown_formatting(&state.draft_text));
+                        if show_preview {
+                            ui.add_space(4.0);
+                            egui::Frame::none()
+                                .fill(p.bg_code)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(10.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Formatted Preview")
+                                            .small()
+                                            .color(p.text_muted),
+                                    );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("rg_composer_live_preview")
+                                        .max_height(110.0)
+                                        .show(ui, |ui| {
+                                            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+                                            CommonMarkViewer::new().show(
+                                                ui,
+                                                md_cache,
+                                                &state.draft_text,
+                                            );
+                                        });
+                                });
                         }
 
                         ui.add_space(6.0);
@@ -482,23 +542,22 @@ pub fn render_composer(
                                         .map(|id| state.is_conv_busy(id))
                                         .unwrap_or(false);
                                     let show_stop = is_busy && state.draft_text.trim().is_empty();
-                                    let (glyph, fill, tip) = if show_stop {
-                                        ("■", p.accent_red, "Stop generation")
+                                    let (icon_kind, fill, tip) = if show_stop {
+                                        (IconKind::StopSquare, p.accent_red, "Stop generation")
                                     } else if is_busy {
-                                        ("+", p.accent_amber, "Queue follow-up message")
+                                        (IconKind::Plus, p.accent_amber, "Queue follow-up message")
                                     } else {
-                                        ("↑", p.accent_blue, "Send message")
+                                        (IconKind::SendUp, p.accent_blue, "Send message")
                                     };
-                                    let send_btn = egui::Button::new(
-                                        RichText::new(glyph).strong().color(Color32::WHITE),
-                                    )
-                                    .fill(fill)
-                                    .rounding(Rounding::same(99.0));
-                                    if ui
-                                        .add_sized([28.0, 28.0], send_btn)
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                    {
+                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                        Vec2::splat(28.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().circle_filled(btn_rect.center(), 14.0, fill);
+                                    let icon_r =
+                                        Rect::from_center_size(btn_rect.center(), Vec2::splat(14.0));
+                                    paint_icon_in_rect(ui.painter(), icon_r, icon_kind, Color32::WHITE);
+                                    if btn_resp.on_hover_text(tip).clicked() {
                                         action = Some(ComposerAction::SendOrStop);
                                     }
 
@@ -511,7 +570,7 @@ pub fn render_composer(
                                         .unwrap_or(&MODE_OPTIONS[0]);
                                     egui::menu::menu_button(
                                         ui,
-                                        RichText::new(format!("🛡  {}  ▾", active_mode_spec.label))
+                                        RichText::new(format!("{}  v", active_mode_spec.label))
                                             .color(p.text_secondary),
                                         |ui| {
                                             ui.set_min_width(250.0);
@@ -528,7 +587,7 @@ pub fn render_composer(
                                                     opt.value == state.settings.default_mode;
                                                 ui.horizontal(|ui| {
                                                     let title = if is_sel {
-                                                        RichText::new(format!("✓  {}", opt.label))
+                                                        RichText::new(format!("*  {}", opt.label))
                                                             .strong()
                                                             .color(p.accent_blue)
                                                     } else {
@@ -669,17 +728,17 @@ fn render_model_picker_menu(
 
     let selected_orch = orchestrator_entries.iter().find(|e| e.id == current_model);
     let trigger_label = if let Some(orch) = selected_orch {
-        format!("Orchestrator  {}  ▾", format_orchestrator_variant(orch))
+        format!("Orchestrator  {}  v", format_orchestrator_variant(orch))
     } else if let Some(entry) = state.models.iter().find(|m| m.id == current_model) {
         let eff = format_effort_label(entry.effort.as_deref().or(Some(current_effort)));
         if eff.is_empty() {
-            format!("{}  ▾", entry.family_label)
+            format!("{}  v", entry.family_label)
         } else {
-            format!("{}  {}  ▾", entry.family_label, eff)
+            format!("{}  {}  v", entry.family_label, eff)
         }
     } else {
         format!(
-            "{}  {}  ▾",
+            "{}  {}  v",
             current_model,
             format_effort_label(Some(current_effort))
         )
@@ -695,7 +754,7 @@ fn render_model_picker_menu(
             let has_submenu = group.entries.len() > 1;
             if has_submenu {
                 let fam_text = if is_family_active {
-                    RichText::new(format!("●  {}", group.family_label))
+                    RichText::new(format!("*  {}", group.family_label))
                         .strong()
                         .color(p.accent_blue)
                 } else {
@@ -715,7 +774,7 @@ fn render_model_picker_menu(
                         let eff_label = format_effort_label(Some(eff_raw));
                         let is_exact = entry.id == current_model;
                         let lbl = if is_exact {
-                            RichText::new(format!("✓  {eff_label}"))
+                            RichText::new(format!("*  {eff_label}"))
                                 .strong()
                                 .color(p.accent_blue)
                         } else {
@@ -734,7 +793,7 @@ fn render_model_picker_menu(
             } else if let Some(single) = group.entries.first() {
                 let is_exact = single.id == current_model;
                 let lbl = if is_exact {
-                    RichText::new(format!("✓  {}", single.display_name))
+                    RichText::new(format!("*  {}", single.display_name))
                         .strong()
                         .color(p.accent_blue)
                 } else {
@@ -758,7 +817,7 @@ fn render_model_picker_menu(
         if !orchestrator_entries.is_empty() {
             let is_orch_active = selected_orch.is_some();
             let orch_lbl = if is_orch_active {
-                RichText::new("●  Orchestrator")
+                RichText::new("*  Orchestrator")
                     .strong()
                     .color(p.accent_blue)
             } else {
@@ -777,7 +836,7 @@ fn render_model_picker_menu(
                     let is_exact = entry.id == current_model;
                     let variant = format_orchestrator_variant(entry);
                     let lbl = if is_exact {
-                        RichText::new(format!("✓  {variant}"))
+                        RichText::new(format!("*  {variant}"))
                             .strong()
                             .color(p.accent_blue)
                     } else {
@@ -801,10 +860,10 @@ fn render_model_picker_menu(
         ui.separator();
 
         // View Usage row with hover Quota Ring Card (1:1 with `USAGE_SUBMENU_KEY`)
-        ui.menu_button(RichText::new("📊  View Usage").color(p.text_secondary), |ui| {
+        ui.menu_button(RichText::new("View Usage").color(p.text_secondary), |ui| {
             render_usage_hover_submenu(ui, p, state.usage_snapshot.as_ref());
             ui.separator();
-            if ui.button("Open Full Analytics  ▸").clicked() {
+            if ui.button("Open Full Analytics  >").clicked() {
                 *action = Some(ComposerAction::OpenUsageView);
                 ui.close_menu();
             }

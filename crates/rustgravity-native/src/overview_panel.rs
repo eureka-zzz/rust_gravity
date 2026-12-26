@@ -1,5 +1,5 @@
 use crate::state::{format_relative_age, NativeAppState, RightPanelTab};
-use crate::theme::{card_frame, status_pill};
+use crate::theme::{card_frame, mini_icon_button, status_pill, IconKind};
 use egui::{Align2, Area, Id, Order, RichText, Ui};
 use rustgravity_core::models::{StepKind, StepStatus, Transcript};
 
@@ -39,9 +39,9 @@ pub fn render_conv_more_menu(
     let active_conv = state.active_conversation();
     let has_conv = active_conv.is_some();
     let pinned_label = if active_conv.map(|c| c.pinned).unwrap_or(false) {
-        "★  Unpin"
+        "Unpin"
     } else {
-        "☆  Pin"
+        "Pin"
     };
     let remote_on = state
         .remote_status
@@ -53,11 +53,11 @@ pub fn render_conv_more_menu(
 
     egui::menu::menu_button(
         ui,
-        RichText::new("⋮").strong().color(p.text_secondary),
+        RichText::new("...").strong().color(p.text_secondary),
         |ui| {
             ui.set_min_width(210.0);
             if ui
-                .add_enabled(has_conv, egui::Button::new("✎  Rename"))
+                .add_enabled(has_conv, egui::Button::new("Rename"))
                 .clicked()
             {
                 action = Some(OverviewAction::RenameActive);
@@ -81,7 +81,7 @@ pub fn render_conv_more_menu(
                     if remote_on { p.accent_green } else { p.text_muted },
                 );
             });
-            if ui.button("Plugins & Skills  ▸").clicked() {
+            if ui.button("Plugins & Skills  >").clicked() {
                 action = Some(OverviewAction::OpenPluginsSettings);
                 ui.close_menu();
             }
@@ -172,7 +172,7 @@ pub fn render_floating_overview(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Overview").strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
+                        if mini_icon_button(ui, p, IconKind::Close, "Close Overview").clicked() {
                             action = Some(OverviewAction::CloseOverview);
                         }
                     });
@@ -200,9 +200,9 @@ pub fn render_floating_overview(
                 ui.horizontal(|ui| {
                     if ui
                         .button(if plugins_count > 0 {
-                            format!("Plugins ({plugins_count})  ▸")
+                            format!("Plugins ({plugins_count})  >")
                         } else {
-                            "Plugins  ▸".to_string()
+                            "Plugins  >".to_string()
                         })
                         .clicked()
                     {

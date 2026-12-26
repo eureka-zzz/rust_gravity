@@ -40,13 +40,33 @@ pub fn render_settings_modal(
     let mut open = state.settings_open;
     let palette = state.palette;
 
+    // Semi-transparent click-outside backdrop (matches `.rg-modal-backdrop` in RustGravity!)
+    let screen_rect = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("rg_settings_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 155));
+            if resp.clicked() {
+                open = false;
+            }
+        });
+
+    let win_w = (screen_rect.width() - 64.0).clamp(580.0, 780.0);
+    let win_h = (screen_rect.height() - 64.0).clamp(420.0, 560.0);
+    let nav_width = 166.0;
+    let body_width = (win_w - nav_width - 60.0).max(320.0);
+    let inner_h = (win_h - 54.0).max(340.0);
+
     egui::Window::new("Settings")
         .id(egui::Id::new("rg_settings_modal"))
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
-        .resizable(true)
-        .default_size([780.0, 560.0])
-        .min_size([620.0, 440.0])
+        .resizable(false)
+        .fixed_size([win_w, win_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(
             egui::Frame::window(&ctx.style())
@@ -54,20 +74,16 @@ pub fn render_settings_modal(
                 .stroke(egui::Stroke::new(1.0, palette.border_composer)),
         )
         .show(ctx, |ui| {
-            let total_height = ui.available_height().max(420.0);
-            let nav_width = 170.0;
-            let body_width = (ui.available_width() - nav_width - 20.0).max(320.0);
-
             ui.horizontal_top(|ui| {
-                // Left vertical navigation rail (explicitly vertical so tabs never stack on top of each other!)
+                // Left vertical navigation rail (fixed width, zero feedback loop!)
                 egui::Frame::none()
                     .fill(palette.bg_sidebar)
                     .stroke(egui::Stroke::new(1.0, palette.border_subtle))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::same(8.0))
                     .show(ui, |ui| {
-                        ui.set_width(nav_width);
-                        ui.set_min_height(total_height - 16.0);
+                        ui.set_width(nav_width - 16.0);
+                        ui.set_height(inner_h - 16.0);
                         ui.vertical(|ui| {
                             ui.set_width(nav_width - 16.0);
                             let tabs = [
@@ -109,15 +125,18 @@ pub fn render_settings_modal(
 
                 ui.add_space(10.0);
 
-                // Right vertical scrollable body pane
+                // Right vertical scrollable body pane (strictly clamped to fixed window size)
                 ui.vertical(|ui| {
                     ui.set_width(body_width);
-                    ui.set_min_height(total_height - 8.0);
+                    ui.set_max_width(body_width);
+                    ui.set_height(inner_h);
                     ScrollArea::vertical()
                         .id_salt("rg_settings_body_scroll")
-                        .max_height(total_height - 8.0)
+                        .auto_shrink([false, false])
+                        .max_height(inner_h)
                         .show(ui, |ui| {
-                            ui.set_width(body_width - 12.0);
+                            ui.set_width(body_width - 14.0);
+                            ui.set_max_width(body_width - 14.0);
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             match state.settings_tab {
                                 SettingsTab::General => {
