@@ -1,0 +1,789 @@
+use crate::state::{format_compact_tokens, NativeAppState, SettingsTab};
+use crate::theme::{card_frame, draw_qr_code, play_native_chime, status_pill};
+use egui::{ProgressBar, RichText, ScrollArea, Ui};
+use rustgravity_core::models::{ExecutionMode, QueueMode, SendKey};
+
+pub enum SettingsAction {
+    SaveSettings,
+    RefreshUsageAndAnalytics,
+    RefreshCustomizations(bool),
+    TogglePlugin {
+        name: String,
+        source: String,
+        enabled: bool,
+    },
+    DeleteSkill(String),
+    StartAgyLogin,
+    CompleteAgyLogin(String),
+    CancelAgyLogin,
+    LogoutAgy,
+    RemoteControl(String),
+    SetRemoteDeviceName(String),
+    ClearLocalCaches,
+    Close,
+}
+
+pub fn render_settings_modal(
+    ctx: &egui::Context,
+    state: &mut NativeAppState,
+) -> Option<SettingsAction> {
+    if !state.settings_open {
+        return None;
+    }
+
+    let mut action: Option<SettingsAction> = None;
+    let mut open = state.settings_open;
+    let palette = state.palette;
+
+    egui::Window::new("Settings")
+        .id(egui::Id::new("rg_settings_modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([760.0, 540.0])
+        .min_size([600.0, 420.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(palette.bg_elevated)
+                .stroke(egui::Stroke::new(1.0, palette.border_composer)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                // Left navigation rail
+                egui::Frame::none()
+                    .fill(palette.bg_sidebar)
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(156.0);
+                        ui.set_min_height(460.0);
+                        let tabs = [
+                            (SettingsTab::General, "General"),
+                            (SettingsTab::Appearance, "Appearance"),
+                            (SettingsTab::Models, "Models & Usage"),
+                            (SettingsTab::Customizations, "Customizations"),
+                            (SettingsTab::Account, "Account & Remote"),
+                            (SettingsTab::Storage, "Storage"),
+                            (SettingsTab::Shortcuts, "Shortcuts"),
+                            (SettingsTab::About, "About"),
+                        ];
+                        for (tab, label) in tabs {
+                            let selected = state.settings_tab == tab;
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::SelectableLabel::new(selected, label),
+                                )
+                                .clicked()
+                            {
+                                state.settings_tab = tab;
+                                if tab == SettingsTab::Models && state.token_analytics.is_none() {
+                                    action = Some(SettingsAction::RefreshUsageAndAnalytics);
+                                } else if tab == SettingsTab::Customizations
+                                    && state.customizations.is_none()
+                                {
+                                    action = Some(SettingsAction::RefreshCustomizations(false));
+                                }
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // Right scrollable body
+                ScrollArea::vertical()
+                    .id_salt("rg_settings_body_scroll")
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        match state.settings_tab {
+                            SettingsTab::General => render_general_tab(ui, state, &mut action),
+                            SettingsTab::Appearance => {
+                                render_appearance_tab(ui, state, &mut action)
+                            }
+                            SettingsTab::Models => render_models_tab(ui, state, &mut action),
+                            SettingsTab::Customizations => {
+                                render_customizations_tab(ui, state, &mut action)
+                            }
+                            SettingsTab::Account => render_account_tab(ui, state, &mut action),
+                            SettingsTab::Storage => render_storage_tab(ui, state, &mut action),
+                            SettingsTab::Shortcuts => render_shortcuts_tab(ui, state),
+                            SettingsTab::About => render_about_tab(ui, state),
+                        }
+                    });
+            });
+        });
+
+    if !open {
+        state.settings_open = false;
+        if action.is_none() {
+            action = Some(SettingsAction::Close);
+        }
+    }
+
+    action
+}
+
+fn render_general_tab(
+    ui: &mut Ui,
+    state: &mut NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.heading("General");
+    ui.label(
+        RichText::new("Configure agent execution, prompt queueing, and session behavior.")
+            .color(p.text_muted),
+    );
+    ui.add_space(8.0);
+
+    let mut changed = false;
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label("Default Execution Mode:");
+            egui::ComboBox::from_id_salt("settings_default_mode")
+                .selected_text(format!("{:?}", state.settings.default_mode))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        ExecutionMode::RequestReview,
+                        ExecutionMode::AcceptEdits,
+                        ExecutionMode::Plan,
+                        ExecutionMode::Turbo,
+                    ] {
+                        if ui
+                            .selectable_label(state.settings.default_mode == mode, format!("{:?}", mode))
+                            .clicked()
+                        {
+                            state.settings.default_mode = mode;
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Message Queue Mode:");
+            if ui
+                .radio_value(&mut state.settings.queue_mode, QueueMode::Queue, "Queue")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .radio_value(
+                    &mut state.settings.queue_mode,
+                    QueueMode::Immediate,
+                    "Immediate (Interrupt)",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Send Shortcut:");
+            if ui
+                .radio_value(&mut state.settings.send_key, SendKey::Enter, "Enter")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .radio_value(
+                    &mut state.settings.send_key,
+                    SendKey::CtrlEnter,
+                    "Ctrl+Enter",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        ui.separator();
+        if ui
+            .checkbox(&mut state.settings.sandbox_enabled, "Enable agy sandbox mode")
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut state.settings.auto_prewarm,
+                "Auto-prewarm warm agy sessions on switch",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut state.settings.prevent_sleep,
+                "Prevent system sleep while RustGravity is open",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        let mut verbose = state.settings.conversation_steps == "verbose";
+        if ui
+            .checkbox(&mut verbose, "Expand thinking & tool steps by default")
+            .changed()
+        {
+            state.settings.conversation_steps = if verbose {
+                "verbose".to_string()
+            } else {
+                "default".to_string()
+            };
+            changed = true;
+        }
+    });
+
+    if changed {
+        *action = Some(SettingsAction::SaveSettings);
+    }
+}
+
+fn render_appearance_tab(
+    ui: &mut Ui,
+    state: &mut NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.heading("Appearance & Audio");
+    ui.label(
+        RichText::new("Customize native theme preset, font scaling, and OS completion chime.")
+            .color(p.text_muted),
+    );
+    ui.add_space(8.0);
+
+    let mut changed = false;
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label("Theme Preset:");
+            for (id, label) in [
+                ("default-dark", "Antigravity Dark"),
+                ("midnight", "Midnight"),
+                ("slate", "Slate"),
+                ("light-clean", "Light Clean"),
+            ] {
+                if ui
+                    .selectable_label(state.settings.theme_preset == id, label)
+                    .clicked()
+                {
+                    state.settings.theme_preset = id.to_string();
+                    state.settings.theme_mode = if id == "light-clean" {
+                        "light".to_string()
+                    } else {
+                        "dark".to_string()
+                    };
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Font Size:");
+            let mut fs = state.settings.font_size as i32;
+            if ui
+                .add(egui::Slider::new(&mut fs, 12..=18).suffix(" px"))
+                .changed()
+            {
+                state.settings.font_size = fs as u8;
+                changed = true;
+            }
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(
+                    &mut state.settings.sound_enabled,
+                    "Play native OS chime on turn completion",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui.small_button("Test Chime").clicked() {
+                play_native_chime(true);
+            }
+        });
+    });
+
+    if changed {
+        *action = Some(SettingsAction::SaveSettings);
+    }
+}
+
+fn render_models_tab(
+    ui: &mut Ui,
+    state: &mut NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.horizontal(|ui| {
+        ui.heading("Models & Token Analytics");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Refresh").clicked() {
+                *action = Some(SettingsAction::RefreshUsageAndAnalytics);
+            }
+            if state.analytics_loading {
+                ui.spinner();
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    // Server Quota Bars
+    if let Some(usage) = &state.usage_snapshot {
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Server Quota").strong());
+            ui.add_space(4.0);
+            for grp in &usage.groups {
+                ui.label(RichText::new(&grp.name).small().color(p.text_muted));
+                for b in &grp.buckets {
+                    let frac = b.remaining_fraction.clamp(0.0, 1.0) as f32;
+                    let pct = (frac * 100.0).round() as u32;
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}", b.name));
+                        ui.add(
+                            ProgressBar::new(frac)
+                                .desired_width(180.0)
+                                .text(format!("{pct}% remaining")),
+                        );
+                    });
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    // Local Token Analytics
+    if let Some(analytics) = &state.token_analytics {
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!(
+                    "Local Token Analytics ({} conversations scanned)",
+                    analytics.scanned_conversations
+                ))
+                .strong(),
+            );
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                cols[0].group(|ui| {
+                    ui.label(RichText::new("Last 24 Hours").small().color(p.text_muted));
+                    ui.label(
+                        RichText::new(format!(
+                            "Direct I/O: {}",
+                            format_compact_tokens(analytics.last_24h.direct_io_tokens)
+                        ))
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "In {} • Out {} • Cache {}",
+                            format_compact_tokens(analytics.last_24h.input_tokens),
+                            format_compact_tokens(analytics.last_24h.output_tokens),
+                            format_compact_tokens(analytics.last_24h.cache_read_tokens),
+                        ))
+                        .small()
+                        .color(p.text_muted),
+                    );
+                });
+                cols[1].group(|ui| {
+                    ui.label(RichText::new("All-Time").small().color(p.text_muted));
+                    ui.label(
+                        RichText::new(format!(
+                            "Direct I/O: {}",
+                            format_compact_tokens(analytics.all_time.direct_io_tokens)
+                        ))
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "In {} • Out {} • Cache {}",
+                            format_compact_tokens(analytics.all_time.input_tokens),
+                            format_compact_tokens(analytics.all_time.output_tokens),
+                            format_compact_tokens(analytics.all_time.cache_read_tokens),
+                        ))
+                        .small()
+                        .color(p.text_muted),
+                    );
+                });
+            });
+
+            if !analytics.models.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Top Models").strong());
+                for row in analytics.models.iter().take(10) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&row.model).monospace().size(12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.1}% • {}",
+                                    row.share_fraction * 100.0,
+                                    format_compact_tokens(row.direct_io_tokens)
+                                ))
+                                .small()
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+                }
+            }
+        });
+    } else {
+        ui.label(RichText::new("Click Refresh to compute local token analytics.").color(p.text_muted));
+    }
+}
+
+fn render_customizations_tab(
+    ui: &mut Ui,
+    state: &mut NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.horizontal(|ui| {
+        ui.heading("Customizations (Rules, Skills & Plugins)");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Rescan").clicked() {
+                *action = Some(SettingsAction::RefreshCustomizations(true));
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    let Some(cust) = state.customizations.clone() else {
+        ui.label(RichText::new("Loading local ~/.gemini customizations...").color(p.text_muted));
+        return;
+    };
+
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let total = cust.rules_tokens + cust.skills_tokens + cust.mcp_tokens;
+        ui.label(
+            RichText::new(format!(
+                "Context Budget: {} / {} tokens (Rules: {}, Skills: {}, MCP: {})",
+                total, cust.token_budget, cust.rules_tokens, cust.skills_tokens, cust.mcp_tokens
+            ))
+            .small(),
+        );
+    });
+    ui.add_space(8.0);
+
+    // Plugins
+    if !cust.plugins.is_empty() {
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Plugins").strong());
+            for plug in &cust.plugins {
+                ui.horizontal(|ui| {
+                    let mut enabled = plug.enabled;
+                    if ui.checkbox(&mut enabled, &plug.name).changed() {
+                        *action = Some(SettingsAction::TogglePlugin {
+                            name: plug.name.clone(),
+                            source: plug.source.clone(),
+                            enabled,
+                        });
+                    }
+                    if !plug.description.is_empty() {
+                        ui.label(RichText::new(&plug.description).small().color(p.text_muted));
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    // Skills
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Skills ({})", cust.skills.len())).strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut state.skills_query)
+                    .hint_text("Filter skills...")
+                    .desired_width(180.0),
+            );
+        });
+        let q = state.skills_query.trim().to_ascii_lowercase();
+        for skill in &cust.skills {
+            if !q.is_empty()
+                && !skill.name.to_ascii_lowercase().contains(&q)
+                && !skill.description.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&skill.name).strong());
+                ui.label(
+                    RichText::new(format!("~{} tok", skill.estimated_tokens))
+                        .small()
+                        .color(p.text_muted),
+                );
+                if skill.excluded {
+                    status_pill(ui, "Excluded", p.accent_amber);
+                }
+                if skill.deletable {
+                    if let Some(dir) = &skill.dir_name {
+                        if ui.small_button("Delete").clicked() {
+                            *action = Some(SettingsAction::DeleteSkill(dir.clone()));
+                        }
+                    }
+                }
+            });
+            if !skill.description.is_empty() {
+                ui.label(RichText::new(&skill.description).small().color(p.text_muted));
+            }
+            ui.add_space(2.0);
+        }
+    });
+}
+
+fn render_account_tab(
+    ui: &mut Ui,
+    state: &mut NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.heading("Account & Remote Control");
+    ui.add_space(6.0);
+
+    // Account card
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Google Antigravity Account").strong());
+            if state.agy_health.authenticated {
+                status_pill(ui, "Signed In", p.accent_green);
+            } else {
+                status_pill(ui, "Signed Out", p.accent_amber);
+            }
+        });
+        if let Some(email) = &state.agy_health.account_email {
+            ui.label(format!("Email: {email}"));
+        }
+        if let Some(plan) = &state.agy_health.plan_label {
+            ui.label(RichText::new(format!("Plan: {plan}")).small().color(p.text_muted));
+        }
+        ui.add_space(6.0);
+
+        if state.agy_health.authenticated {
+            if ui.button("Sign Out").clicked() {
+                *action = Some(SettingsAction::LogoutAgy);
+            }
+        } else {
+            if state.auth_login_url.is_none() {
+                if ui
+                    .add_enabled(!state.auth_busy, egui::Button::new("Start One-Time Sign-In"))
+                    .clicked()
+                {
+                    *action = Some(SettingsAction::StartAgyLogin);
+                }
+            } else if let Some(url) = state.auth_login_url.clone() {
+                ui.label(RichText::new("1. Open or copy this login URL:").small());
+                ui.horizontal(|ui| {
+                    if ui.button("Copy Login URL").clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        *action = Some(SettingsAction::CancelAgyLogin);
+                    }
+                });
+                ui.label(RichText::new(&url).monospace().small().color(p.text_muted));
+                ui.add_space(4.0);
+                ui.label(RichText::new("2. Paste authorization code / callback URL:").small());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.auth_code_draft)
+                            .desired_width(300.0)
+                            .hint_text("Paste code here..."),
+                    );
+                    if ui
+                        .add_enabled(!state.auth_busy, egui::Button::new("Verify & Save"))
+                        .clicked()
+                    {
+                        *action = Some(SettingsAction::CompleteAgyLogin(
+                            state.auth_code_draft.clone(),
+                        ));
+                    }
+                });
+            }
+            if let Some(err) = &state.auth_error {
+                ui.label(RichText::new(err).color(p.accent_red).small());
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Remote Control + Native QR Code card
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let running = state
+            .remote_status
+            .as_ref()
+            .map(|r| r.running)
+            .unwrap_or(false);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Antigravity Remote Control").strong());
+            if running {
+                status_pill(ui, "Running", p.accent_green);
+            } else {
+                status_pill(ui, "Stopped", p.text_muted);
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if !running && ui.button("Start Remote").clicked() {
+                *action = Some(SettingsAction::RemoteControl("start".to_string()));
+            }
+            if running && ui.button("Stop Remote").clicked() {
+                *action = Some(SettingsAction::RemoteControl("stop".to_string()));
+            }
+            if ui.button("Refresh Status").clicked() {
+                *action = Some(SettingsAction::RemoteControl("status".to_string()));
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Device Name:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.remote_device_name_draft)
+                    .desired_width(180.0)
+                    .hint_text("e.g. desktop-win"),
+            );
+            if ui.button("Save Name").clicked() {
+                *action = Some(SettingsAction::SetRemoteDeviceName(
+                    state.remote_device_name_draft.clone(),
+                ));
+            }
+        });
+
+        if let Some(err) = &state.remote_error {
+            ui.label(RichText::new(err).color(p.accent_red).small());
+        }
+
+        if running {
+            let url = state.remote_control_url();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                draw_qr_code(ui, &url, 132.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Scan to open Remote Control").strong());
+                    ui.label(RichText::new(&url).monospace().small().color(p.text_muted));
+                    ui.add_space(4.0);
+                    if ui.button("Copy Remote URL").clicked() {
+                        ui.ctx().copy_text(url);
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn render_storage_tab(
+    ui: &mut Ui,
+    state: &mut NativeAppState,
+    action: &mut Option<SettingsAction>,
+) {
+    let p = state.palette;
+    ui.heading("Storage & CLI Binary");
+    ui.add_space(6.0);
+
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Custom `agy` Binary Path (optional):").strong());
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.agy_path_draft)
+                    .desired_width(340.0)
+                    .hint_text("Auto-detect from PATH"),
+            );
+            if ui.button("Save Path").clicked() {
+                let trimmed = state.agy_path_draft.trim().to_string();
+                state.settings.agy_path = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                *action = Some(SettingsAction::SaveSettings);
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("Local Data Directory: {}", state.settings.data_dir))
+                .monospace()
+                .small()
+                .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+        if ui.button("Clear Local Caches").clicked() {
+            *action = Some(SettingsAction::ClearLocalCaches);
+        }
+    });
+}
+
+fn render_shortcuts_tab(ui: &mut Ui, state: &NativeAppState) {
+    let p = state.palette;
+    ui.heading("Keyboard Shortcuts");
+    ui.add_space(6.0);
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for (keys, desc) in [
+            ("Ctrl+B", "Toggle Sidebar"),
+            ("Ctrl+Shift+B", "Toggle Right Panel (Diff / Files / Tasks / Artifacts)"),
+            ("Ctrl+N", "New Conversation in active project"),
+            ("Ctrl+K", "Focus Sidebar Search"),
+            ("Ctrl+L", "Focus Message Composer"),
+            ("Ctrl+,", "Open / Close Settings"),
+            ("Ctrl+D", "Stop Active Generation"),
+            ("Alt+Up / Alt+Down", "Previous / Next Conversation (latest-to-oldest)"),
+            ("Esc", "Close Settings / Cancel Rename"),
+        ] {
+            ui.horizontal(|ui| {
+                status_pill(ui, keys, p.accent_blue);
+                ui.label(desc);
+            });
+        }
+    });
+}
+
+fn render_about_tab(ui: &mut Ui, state: &NativeAppState) {
+    let p = state.palette;
+    ui.heading("About RustGravity Native");
+    ui.add_space(6.0);
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("RustGravity Native v0.2.1").strong().size(16.0));
+        ui.label(
+            RichText::new(
+                "100% Native Rust desktop client powered by egui/eframe + rustgravity-core (zero WebView2, zero Node.js).",
+            )
+            .color(p.text_secondary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Detected agy CLI: {}",
+                state
+                    .agy_health
+                    .binary_path
+                    .as_deref()
+                    .unwrap_or("Not found")
+            ))
+            .monospace()
+            .small()
+            .color(p.text_muted),
+        );
+    });
+}

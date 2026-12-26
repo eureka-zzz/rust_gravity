@@ -1,7 +1,9 @@
+use crate::theme::Palette;
 use rustgravity_core::models::{
-    AgyHealth, AppSettings, ConversationMeta, ConversationOverview, ExecutionMode,
-    FilePreviewContent, FrontendStreamEvent, GitDiffSummary, ModelEntry, Project, StepKind,
-    StepStatus, Transcript, TurnRecord,
+    AgyHealth, AppSettings, ConversationMeta, ConversationOverview, CustomizationsSnapshot,
+    ExecutionMode, FilePreviewContent, FrontendStreamEvent, GitDiffSummary, ModelEntry, Project,
+    QuotaSnapshot, RemoteControlStatus, StepKind, StepStatus, TokenAnalyticsSnapshot, Transcript,
+    TurnRecord,
 };
 use rustgravity_core::storage::now_ms;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,6 +15,19 @@ pub enum RightPanelTab {
     Review,
     Files,
     Tasks,
+    Artifacts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Appearance,
+    Models,
+    Customizations,
+    Account,
+    Storage,
+    Shortcuts,
+    About,
 }
 
 pub enum BgResult {
@@ -22,19 +37,25 @@ pub enum BgResult {
     },
     Health(AgyHealth),
     Models(Vec<ModelEntry>),
+    UsageSnapshot(Result<QuotaSnapshot, String>),
+    TokenAnalytics(TokenAnalyticsSnapshot),
+    Customizations(CustomizationsSnapshot),
+    RemoteStatus(Result<RemoteControlStatus, String>),
+    AuthLoginStarted(Result<String, String>),
+    AuthLoginCompleted(Result<AgyHealth, String>),
+    LogoutCompleted(Result<AgyHealth, String>),
     TranscriptLoaded {
         local_id: String,
         transcript: Transcript,
     },
     GitDiffLoaded {
-        project_id: Option<String>,
         diff: GitDiffSummary,
     },
     WorkspaceFilesLoaded {
-        project_id: String,
         files: Vec<String>,
     },
     FilePreviewLoaded(Result<FilePreviewContent, String>),
+    ArtifactPreviewLoaded(Result<FilePreviewContent, String>),
     OverviewLoaded {
         local_id: String,
         overview: ConversationOverview,
@@ -45,14 +66,21 @@ pub enum BgResult {
         result: Result<String, String>,
     },
     PickedProjectFolder(Option<String>),
+    StatusNotice(String),
 }
 
 pub struct NativeAppState {
     pub settings: AppSettings,
+    pub palette: Palette,
     pub projects: Vec<Project>,
     pub conversations: Vec<ConversationMeta>,
     pub models: Vec<ModelEntry>,
     pub agy_health: AgyHealth,
+    pub usage_snapshot: Option<QuotaSnapshot>,
+    pub token_analytics: Option<TokenAnalyticsSnapshot>,
+    pub customizations: Option<CustomizationsSnapshot>,
+    pub remote_status: Option<RemoteControlStatus>,
+
     pub active_conv_id: Option<String>,
     pub active_project_id: Option<String>,
 
@@ -70,7 +98,11 @@ pub struct NativeAppState {
     pub collapsed_projects: HashSet<String>,
     pub draft_text: String,
 
-    // Right panel state (#3: Review diff, Workspace files + preview, Tasks)
+    // Rename modal state
+    pub renaming_conv_id: Option<String>,
+    pub rename_draft: String,
+
+    // Right panel state (#3: Review diff, Workspace files + preview, Tasks, Artifacts)
     pub right_panel_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub git_diff: Option<GitDiffSummary>,
@@ -79,7 +111,25 @@ pub struct NativeAppState {
     pub files_filter_query: String,
     pub selected_file_preview: Option<FilePreviewContent>,
     pub file_preview_error: Option<String>,
+    pub selected_artifact_preview: Option<FilePreviewContent>,
+    pub artifact_preview_error: Option<String>,
     pub overview_by_conv: HashMap<String, ConversationOverview>,
+
+    // Settings modal state (#4: General, Appearance, Models/Analytics, Customizations, Account/QR, Storage)
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub agy_path_draft: String,
+    pub remote_device_name_draft: String,
+    pub remote_error: Option<String>,
+    pub skills_query: String,
+    pub analytics_loading: bool,
+
+    // Auth sign-in flow
+    pub auth_login_url: Option<String>,
+    pub auth_code_draft: String,
+    pub auth_busy: bool,
+    pub auth_error: Option<String>,
+
     pub status_banner: Option<String>,
 }
 
@@ -90,13 +140,21 @@ impl NativeAppState {
         conversations: Vec<ConversationMeta>,
         models: Vec<ModelEntry>,
         agy_health: AgyHealth,
+        cached_usage: Option<QuotaSnapshot>,
     ) -> Self {
+        let palette = Palette::from_preset(&settings.theme_preset);
+        let agy_path_draft = settings.agy_path.clone().unwrap_or_default();
         let mut state = Self {
             settings,
+            palette,
             projects,
             conversations,
             models,
             agy_health,
+            usage_snapshot: cached_usage,
+            token_analytics: None,
+            customizations: None,
+            remote_status: None,
             active_conv_id: None,
             active_project_id: None,
             transcripts: HashMap::new(),
@@ -109,6 +167,8 @@ impl NativeAppState {
             sidebar_search: String::new(),
             collapsed_projects: HashSet::new(),
             draft_text: String::new(),
+            renaming_conv_id: None,
+            rename_draft: String::new(),
             right_panel_open: false,
             right_panel_tab: RightPanelTab::Review,
             git_diff: None,
@@ -117,7 +177,20 @@ impl NativeAppState {
             files_filter_query: String::new(),
             selected_file_preview: None,
             file_preview_error: None,
+            selected_artifact_preview: None,
+            artifact_preview_error: None,
             overview_by_conv: HashMap::new(),
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            agy_path_draft,
+            remote_device_name_draft: String::new(),
+            remote_error: None,
+            skills_query: String::new(),
+            analytics_loading: false,
+            auth_login_url: None,
+            auth_code_draft: String::new(),
+            auth_busy: false,
+            auth_error: None,
             status_banner: None,
         };
         state.sort_all_latest_first();
@@ -144,28 +217,24 @@ impl NativeAppState {
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
         });
 
-        let mut latest_by_proj: HashMap<&str, u64> = HashMap::new();
+        let mut latest_by_proj: HashMap<String, u64> = HashMap::new();
         for conv in &self.conversations {
-            if let Some(pid) = conv.project_id.as_deref() {
+            if let Some(pid) = conv.project_id.as_ref() {
                 let ts = if conv.updated_at_ms > 0 {
                     conv.updated_at_ms
                 } else {
                     conv.created_at_ms
                 };
-                let entry = latest_by_proj.entry(pid).or_insert(0);
+                let entry = latest_by_proj.entry(pid.clone()).or_insert(0);
                 if ts > *entry {
                     *entry = ts;
                 }
             }
         }
-        let latest_owned: HashMap<String, u64> = latest_by_proj
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
 
         self.projects.sort_by(|a, b| {
-            let ta = latest_owned.get(&a.id).copied().unwrap_or(a.created_at_ms);
-            let tb = latest_owned.get(&b.id).copied().unwrap_or(b.created_at_ms);
+            let ta = latest_by_proj.get(&a.id).copied().unwrap_or(a.created_at_ms);
+            let tb = latest_by_proj.get(&b.id).copied().unwrap_or(b.created_at_ms);
             tb.cmp(&ta)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
@@ -217,7 +286,23 @@ impl NativeAppState {
         }
     }
 
-    /// Applies stream events directly in-place inside Rust memory (no JSON IPC, no array re-cloning).
+    pub fn remote_control_url(&self) -> String {
+        if let Some(rs) = &self.remote_status {
+            if let Some(url) = &rs.remote_url {
+                if !url.is_empty() {
+                    return url.clone();
+                }
+            }
+            if let Some(rid) = &rs.remote_id {
+                if !rid.is_empty() {
+                    return format!("https://antigravity.google.com/r/{rid}");
+                }
+            }
+        }
+        "https://antigravity.google.com".to_string()
+    }
+
+    /// Applies stream events directly in-place inside Rust memory (zero JSON IPC).
     pub fn apply_stream_event(&mut self, ev: FrontendStreamEvent) -> Option<(String, String)> {
         match ev {
             FrontendStreamEvent::ConversationUpdated { conversation } => {
@@ -371,5 +456,15 @@ pub fn format_relative_age(ts_ms: u64) -> String {
         format!("{}h", diff_sec / 3600)
     } else {
         format!("{}d", diff_sec / 86_400)
+    }
+}
+
+pub fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
