@@ -8,7 +8,8 @@ use rustgravity_core::models::{
 use rustgravity_core::storage::now_ms;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub const MAX_CACHED_TRANSCRIPTS: usize = 8;
+pub const MAX_CACHED_TRANSCRIPTS: usize = 3;
+pub const INITIAL_VISIBLE_TURNS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightPanelTab {
@@ -101,6 +102,7 @@ pub struct NativeAppState {
 
     pub active_conv_id: Option<String>,
     pub active_project_id: Option<String>,
+    pub max_visible_turns: usize,
 
     // Bounded in-process transcript cache (eliminates unbounded V8 heap duplication)
     pub transcripts: HashMap<String, Transcript>,
@@ -180,6 +182,7 @@ impl NativeAppState {
             remote_status: None,
             active_conv_id: None,
             active_project_id: None,
+            max_visible_turns: INITIAL_VISIBLE_TURNS,
             transcripts: HashMap::new(),
             transcript_lru: VecDeque::new(),
             in_flight_by_conv: HashMap::new(),

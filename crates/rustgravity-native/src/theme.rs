@@ -558,6 +558,7 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> Palette {
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style.wrap_mode = Some(TextWrapMode::Wrap);
+    style.animation_time = 0.16;
     // Keep GUI chrome non-selectable; chat transcript & file previews opt-in locally.
     style.interaction.selectable_labels = false;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);

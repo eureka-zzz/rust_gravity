@@ -5,6 +5,30 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+/// Downscales raw RGBA8 pixels to fit within `max_dim x max_dim` so UI thumbnails use ~64 KB
+/// instead of ~8 MB for a full-res 1080p screenshot (full-res PNG stays untouched on disk).
+fn make_thumbnail_color_image(width: usize, height: usize, rgba: &[u8], max_dim: usize) -> ColorImage {
+    if width <= max_dim && height <= max_dim {
+        return ColorImage::from_rgba_unmultiplied([width, height], rgba);
+    }
+    let scale = (max_dim as f32 / width.max(height) as f32).min(1.0);
+    let tw = ((width as f32 * scale).round() as usize).max(1);
+    let th = ((height as f32 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        let sy = (y * height) / th;
+        for x in 0..tw {
+            let sx = (x * width) / tw;
+            let src_i = (sy * width + sx) * 4;
+            let dst_i = (y * tw + x) * 4;
+            if src_i + 4 <= rgba.len() {
+                out[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
+            }
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([tw, th], &out)
+}
+
 pub fn is_image_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -76,7 +100,7 @@ pub fn try_paste_clipboard_images(
             }
 
             let color_img =
-                ColorImage::from_rgba_unmultiplied([img.width, img.height], img.bytes.as_ref());
+                make_thumbnail_color_image(img.width, img.height, img.bytes.as_ref(), 128);
             let tex = ctx.load_texture(
                 format!("attach_thumb_{ts}"),
                 color_img,
@@ -139,7 +163,7 @@ pub fn attach_dropped_image_file(ctx: &Context, path: &Path) -> AttachedImage {
                         width = info.width as usize;
                         height = info.height as usize;
                         let pixels = &buf[..info.buffer_size()];
-                        let color_img = ColorImage::from_rgba_unmultiplied([width, height], pixels);
+                        let color_img = make_thumbnail_color_image(width, height, pixels, 128);
                         texture = Some(ctx.load_texture(
                             format!("drop_thumb_{}", now_ms()),
                             color_img,

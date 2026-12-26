@@ -421,6 +421,7 @@ pub fn render_composer(
 
     egui::TopBottomPanel::bottom("rg_composer_panel")
         .resizable(false)
+        .show_separator_line(false)
         .frame(
             egui::Frame::none()
                 .fill(p.bg_canvas)

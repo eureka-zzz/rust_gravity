@@ -21,7 +21,9 @@ use crate::overview_panel::{format_transcript_markdown, render_floating_overview
 use crate::right_panel::{render_right_panel, RightPanelAction};
 use crate::settings_modal::{render_settings_modal, SettingsAction};
 use crate::sidebar::{render_sidebar, SidebarAction};
-use crate::state::{BgResult, ComposerPopup, NativeAppState, RightPanelTab, SettingsTab};
+use crate::state::{
+    BgResult, ComposerPopup, NativeAppState, RightPanelTab, SettingsTab, INITIAL_VISIBLE_TURNS,
+};
 use crate::theme::{apply_theme, install_system_fonts, play_native_chime, status_pill};
 use egui::{Key, Margin, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
@@ -69,6 +71,8 @@ impl RustGravityNativeApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()
                 .expect("failed creating tokio runtime"),
@@ -463,6 +467,7 @@ impl RustGravityNativeApp {
             .and_then(|c| c.project_id.clone());
         self.state.active_conv_id = Some(conv_id.clone());
         self.state.active_project_id = proj_id;
+        self.state.max_visible_turns = INITIAL_VISIBLE_TURNS;
         self.state.overview_open = false;
         self.state.selected_file_preview = None;
         self.state.file_preview_error = None;
@@ -492,6 +497,7 @@ impl RustGravityNativeApp {
                 self.state.sort_all_latest_first();
                 self.state.active_conv_id = Some(lid.clone());
                 self.state.active_project_id = project_id;
+                self.state.max_visible_turns = INITIAL_VISIBLE_TURNS;
                 self.state.overview_open = false;
                 self.state.insert_transcript(
                     lid.clone(),
@@ -1457,6 +1463,9 @@ impl eframe::App for RustGravityNativeApp {
                 ChatAction::OpenAuthSettings => {
                     self.state.settings_open = true;
                     self.state.settings_tab = SettingsTab::Account;
+                }
+                ChatAction::LoadMoreTurns => {
+                    self.state.max_visible_turns = self.state.max_visible_turns.saturating_add(20);
                 }
                 ChatAction::Overview(ov_act) => self.handle_overview_action(ov_act, ctx),
             }

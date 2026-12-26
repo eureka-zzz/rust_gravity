@@ -20,6 +20,7 @@ pub enum ChatAction {
     },
     DismissDenial(String),
     OpenAuthSettings,
+    LoadMoreTurns,
     Overview(OverviewAction),
 }
 
@@ -74,6 +75,18 @@ fn render_markdown_with_wrapped_tables(
     text: &str,
     max_w: f32,
 ) {
+    // Zero-allocation fast path when there is no GFM table pipe in this block
+    if !text.contains('|') {
+        ui.scope(|ui| {
+            ui.set_max_width(max_w);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+            CommonMarkViewer::new()
+                .max_image_width(Some((max_w - 8.0).max(120.0) as usize))
+                .show(ui, md_cache, text);
+        });
+        return;
+    }
+
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
     let mut md_buf = String::new();
@@ -440,6 +453,7 @@ pub fn render_chat_area(
             ScrollArea::vertical()
                 .id_salt("rg_chat_scroll")
                 .auto_shrink([false, false])
+                .wheel_scroll_multiplier(egui::vec2(1.0, 1.35))
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     // Enable text selection ONLY inside the chat transcript area (not GUI chrome!)
@@ -471,10 +485,26 @@ pub fn render_chat_area(
                             if turns.is_empty() {
                                 render_empty_hero(ui, p);
                             } else {
-                                let last_idx = turns.len().saturating_sub(1);
+                                let total_turns = turns.len();
+                                let start_idx = total_turns.saturating_sub(state.max_visible_turns);
+                                if start_idx > 0 {
+                                    ui.vertical_centered(|ui| {
+                                        if ui
+                                            .button(format!(
+                                                "Load earlier turns ({start_idx} hidden)"
+                                            ))
+                                            .clicked()
+                                        {
+                                            action = Some(ChatAction::LoadMoreTurns);
+                                        }
+                                    });
+                                    ui.add_space(10.0);
+                                }
+
+                                let last_idx = total_turns.saturating_sub(1);
                                 let verbose = state.settings.conversation_steps == "verbose";
 
-                                for (idx, turn) in turns.iter().enumerate() {
+                                for (idx, turn) in turns.iter().enumerate().skip(start_idx) {
                                     // User message bubble: right-aligned (max 78% of column width)
                                     let bubble_max = (col_w * 0.78).max(160.0);
                                     let left_push = (col_w - bubble_max).max(0.0);
