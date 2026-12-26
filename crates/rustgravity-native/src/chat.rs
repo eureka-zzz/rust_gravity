@@ -453,7 +453,6 @@ pub fn render_chat_area(
             ScrollArea::vertical()
                 .id_salt("rg_chat_scroll")
                 .auto_shrink([false, false])
-                .wheel_scroll_multiplier(egui::vec2(1.0, 1.35))
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     // Enable text selection ONLY inside the chat transcript area (not GUI chrome!)
